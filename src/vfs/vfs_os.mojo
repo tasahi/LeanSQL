@@ -126,7 +126,7 @@ struct DiskFile(Movable):
         var c_path_buf = _make_c_path(path)
         var c_path = Pointer[c_char, ImmutAnyOrigin](unsafe_from_address=Int(c_path_buf.unsafe_ptr()))
 
-        var fd = external_call["open", c_int, Pointer[c_char, ImmutAnyOrigin], c_int, c_int](
+        var fd = external_call["open", c_int, Pointer[c_char, ImmutAnyOrigin], c_int, c_int, num_fixed_args=2](
             c_path, c_int(flags), c_int(0o644)
         )
 
