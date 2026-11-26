@@ -11,11 +11,11 @@ struct Vector(Copyable, Movable):
     def __init__(out self, values: List[Float64]):
         self.data = values.copy()
 
-    def __moveinit__(out self, mut existing: Self):
-        self.data = existing.data^
+    def __init__(out self, *, deinit move: Self):
+        self.data = move.data^
 
-    def __copyinit__(out self, existing: Self):
-        self.data = existing.data.copy()
+    def __init__(out self, *, copy: Self):
+        self.data = copy.data.copy()
 
     def dim(self) -> Int:
         return len(self.data)
@@ -31,7 +31,7 @@ struct Vector(Copyable, Movable):
 
 
 def parse_vector(raw_str: String) -> Vector:
-    """Parses a vector from string format like '[0.1, 0.2, 0.3]' or '0.1,0.2,0.3'."""
+    """ Parses a vector from string format like '[0.1, 0.2, 0.3]' or '0.1,0.2,0.3'."""
     var s = String(raw_str.strip())
     var clean_s: String
     if s.startswith("[") and s.endswith("]"):
@@ -55,7 +55,7 @@ def parse_vector(raw_str: String) -> Vector:
 
 
 def vec_dot_product(v1: Vector, v2: Vector) -> Float64:
-    """Computes the dot product of two vectors."""
+    """ Computes the dot product of two vectors."""
     var n = len(v1.data)
     if len(v2.data) < n:
         n = len(v2.data)
@@ -67,13 +67,13 @@ def vec_dot_product(v1: Vector, v2: Vector) -> Float64:
 
 
 def vec_l2_norm(v: Vector) -> Float64:
-    """Computes the Euclidean (L2) norm of a vector."""
+    """ Computes the Euclidean (L2) norm of a vector."""
     var dot = vec_dot_product(v, v)
     return sqrt(dot)
 
 
 def vec_distance_l2(v1: Vector, v2: Vector) -> Float64:
-    """Computes the Euclidean (L2) distance between two vectors: sqrt(sum((a_i - b_i)^2))."""
+    """ Computes the Euclidean (L2) distance between two vectors: sqrt(sum((a_i - b_i)^2))."""
     var n = len(v1.data)
     if len(v2.data) < n:
         n = len(v2.data)
@@ -86,7 +86,7 @@ def vec_distance_l2(v1: Vector, v2: Vector) -> Float64:
 
 
 def vec_distance_cosine(v1: Vector, v2: Vector) -> Float64:
-    """Computes the Cosine distance: 1.0 - (v1 . v2) / (||v1|| * ||v2||)."""
+    """ Computes the Cosine distance: 1.0 - (v1 . v2) / (||v1|| * ||v2||)."""
     var norm1 = vec_l2_norm(v1)
     var norm2 = vec_l2_norm(v2)
     if norm1 == 0.0 or norm2 == 0.0:

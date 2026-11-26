@@ -30,21 +30,21 @@ struct CStatementContext(Copyable, Movable):
         self.is_done = False
         self.last_err = ""
 
-    def __moveinit__(out self, mut existing: Self):
-        self.sql = existing.sql^
-        self.rows = existing.rows^
-        self.col_names = existing.col_names^
-        self.cur_row_idx = existing.cur_row_idx
-        self.is_done = existing.is_done
-        self.last_err = existing.last_err^
+    def __init__(out self, *, deinit move: Self):
+        self.sql = move.sql^
+        self.rows = move.rows^
+        self.col_names = move.col_names^
+        self.cur_row_idx = move.cur_row_idx
+        self.is_done = move.is_done
+        self.last_err = move.last_err^
 
-    def __copyinit__(out self, existing: Self):
-        self.sql = existing.sql
-        self.rows = existing.rows.copy()
-        self.col_names = existing.col_names.copy()
-        self.cur_row_idx = existing.cur_row_idx
-        self.is_done = existing.is_done
-        self.last_err = existing.last_err
+    def __init__(out self, *, copy: Self):
+        self.sql = copy.sql
+        self.rows = copy.rows.copy()
+        self.col_names = copy.col_names.copy()
+        self.cur_row_idx = copy.cur_row_idx
+        self.is_done = copy.is_done
+        self.last_err = copy.last_err
 
     def step(mut self) -> Int:
         if self.is_done:
@@ -104,15 +104,15 @@ struct CDatabaseContext(Copyable, Movable):
         self.last_err = "not an error"
         self.err_code = SQLITE_OK
 
-    def __moveinit__(out self, mut existing: Self):
-        self.con = existing.con^
-        self.last_err = existing.last_err^
-        self.err_code = existing.err_code
+    def __init__(out self, *, deinit move: Self):
+        self.con = move.con^
+        self.last_err = move.last_err^
+        self.err_code = move.err_code
 
-    def __copyinit__(out self, existing: Self):
-        self.con = existing.con.copy()
-        self.last_err = existing.last_err
-        self.err_code = existing.err_code
+    def __init__(out self, *, copy: Self):
+        self.con = copy.con.copy()
+        self.last_err = copy.last_err
+        self.err_code = copy.err_code
 
     def prepare(mut self, sql: String) raises -> CStatementContext:
         var stmt = CStatementContext(sql)

@@ -11,7 +11,7 @@ from src.core.types import *
 from src.engine.row import Value
 from src.vdbe.opcode import *
 from src.vdbe.vm import Vdbe
-from src.sql.parser import SelectStmt
+from src.sql.parser import SelectStmt, EXPR_BINARY, EXPR_COLUMN, EXPR_LITERAL
 
 # Access Path Strategy
 comptime PLAN_FULL_SCAN = 0
@@ -48,15 +48,30 @@ def optimize_where_clause(stmt: SelectStmt) -> QueryPlan:
     """ Determines whether to use direct rowid seek or filtered table scan."""
     var plan = QueryPlan(PLAN_FULL_SCAN)
 
-    if stmt.has_where:
-        if stmt.where_col == "id" or stmt.where_col == "rowid":
-            # Primary Key / RowID direct seek optimization (O(log N))
-            plan.plan_type = PLAN_ROWID_SEEK
-            plan.seek_rowid = stmt.where_val_int
-        else:
-            # Column filter scan
-            plan.plan_type = PLAN_FULL_SCAN
-            plan.filter_val_int = stmt.where_val_int
+    if len(stmt.where_expr) > 0:
+        var expr = stmt.where_expr[0]
+        if expr.kind == EXPR_BINARY and expr.op == "=" and len(expr.args) == 2:
+            var col_name = String("")
+            var lit_val: Int64 = 0
+            var matched = False
+            if expr.args[0].kind == EXPR_COLUMN and expr.args[1].kind == EXPR_LITERAL:
+                col_name = expr.args[0].col_name
+                lit_val = expr.args[1].val.to_int()
+                matched = True
+            elif expr.args[1].kind == EXPR_COLUMN and expr.args[0].kind == EXPR_LITERAL:
+                col_name = expr.args[1].col_name
+                lit_val = expr.args[0].val.to_int()
+                matched = True
+
+            if matched:
+                if col_name == "id" or col_name == "rowid":
+                    # Primary Key / RowID direct seek optimization (O(log N))
+                    plan.plan_type = PLAN_ROWID_SEEK
+                    plan.seek_rowid = lit_val
+                else:
+                    # Column filter scan
+                    plan.plan_type = PLAN_FULL_SCAN
+                    plan.filter_val_int = lit_val
 
     return plan^
 

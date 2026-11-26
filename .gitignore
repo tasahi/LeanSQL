@@ -1,6 +1,8 @@
 # Mojo build artifacts & caches
 *.mojoc
+*.mojopkg
 *.so
+dist/
 test_runner
 __pycache__/
 *.db

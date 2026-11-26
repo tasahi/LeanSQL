@@ -16,7 +16,7 @@ Implements:
 
 from std.memory import Pointer
 from src.core.types import *
-from src.vfs import MemFile, NO_LOCK, SHARED_LOCK, RESERVED_LOCK, EXCLUSIVE_LOCK
+from src.vfs.vfs_os import MemFile, NO_LOCK, SHARED_LOCK, RESERVED_LOCK, EXCLUSIVE_LOCK
 from src.vfs.journal import Journal, JournalRecord, JOURNAL_MODE_DELETE, JOURNAL_MODE_MEMORY
 
 # === Pager States ===
@@ -50,6 +50,9 @@ struct Page(ImplicitlyCopyable, Copyable, Movable):
         self.pgno = move.pgno
         self.data = move.data^
         self.is_dirty = move.is_dirty
+
+
+comptime DbPage = Page
 
 
 struct PCache(Movable):
@@ -117,7 +120,7 @@ struct Pager(Movable):
     var _state: Int
     var _db_size_pages: UInt32
 
-    def __init__(out self, mut file: MemFile, page_size: Int = 4096):
+    def __init__(out self, var file: MemFile, page_size: Int = 4096):
         self._file = file^
         self._pcache = PCache(page_size)
         self._journal = Journal(page_size)
@@ -147,7 +150,7 @@ struct Pager(Movable):
         # 1. Check cache first
         var cached = self._pcache.get(pgno)
         if cached:
-            return cached.value()^
+            return cached.take()
 
         # 2. Allocate and read from underlying file
         var page = Page(pgno, self._page_size)

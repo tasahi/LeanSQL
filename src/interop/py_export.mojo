@@ -110,11 +110,13 @@ def leansql_commit(target_obj: PythonObject) raises -> PythonObject:
     return PythonObject(True)
 
 
-def leansql_load_extension(target_obj: PythonObject, path_obj: PythonObject, entrypoint_obj: PythonObject = PythonObject("sqlite3_extension_init")) raises -> PythonObject:
+def leansql_load_extension(target_obj: PythonObject, path_obj: PythonObject, entrypoint_obj: PythonObject) raises -> PythonObject:
     """ Dynamically loads a shared library extension on the target connection."""
     var addr = parse_handle_address(target_obj)
     var path_str = String(path_obj)
     var entry_str = String(entrypoint_obj)
+    if entry_str == "" or entry_str == "None":
+        entry_str = "sqlite3_extension_init"
     if addr != 0:
         var p = Pointer[Connection, MutAnyOrigin](unsafe_from_address=addr)
         p[].load_extension(path_str, entry_str)

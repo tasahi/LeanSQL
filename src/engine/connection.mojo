@@ -49,7 +49,6 @@ from src.sql.parser import (
     CreateTriggerStmt,
     DropTriggerStmt,
     CTETable,
-    WindowSpec,
     STMT_SELECT,
     STMT_INSERT,
     STMT_UPDATE,

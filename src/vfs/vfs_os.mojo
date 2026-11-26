@@ -148,13 +148,13 @@ struct DiskFile(Movable):
             raise Error("lseek failed for file: " + self._path)
 
         var p_dest_mut = Pointer[NoneType, MutAnyOrigin](unsafe_from_address=Int(p_dest))
-        var n_read = external_call["read", Int, Int, Pointer[NoneType, MutAnyOrigin], Int](
-            self._fd, p_dest_mut, amount
+        var n_read = external_call["read", Int, c_int, Pointer[NoneType, MutAnyOrigin], Int](
+            c_int(self._fd), p_dest_mut, amount
         )
         return n_read
 
     def write[origin: Origin](self, offset: Int64, amount: Int, p_src: Pointer[UInt8, origin]) raises -> Int:
-        """Writes `amount` bytes from `p_src` starting at `offset`."""
+        """ Writes `amount` bytes from `p_src` starting at `offset`."""
         var seek_res = external_call["lseek", c_long, c_int, c_long, c_int](
             c_int(self._fd), c_long(offset), c_int(SEEK_SET)
         )
@@ -162,8 +162,8 @@ struct DiskFile(Movable):
             raise Error("lseek failed for file: " + self._path)
 
         var mut_ptr = Pointer[NoneType, MutAnyOrigin](unsafe_from_address=Int(p_src))
-        var n_written = external_call["write", Int, Int, Pointer[NoneType, MutAnyOrigin], Int](
-            self._fd, mut_ptr, amount
+        var n_written = external_call["write", Int, c_int, Pointer[NoneType, MutAnyOrigin], Int](
+            c_int(self._fd), mut_ptr, amount
         )
         return n_written
 

@@ -46,6 +46,8 @@ from src.sql.optimizer import QueryPlan, PLAN_FULL_SCAN, PLAN_ROWID_SEEK, optimi
 from src.engine.row import Value, Row
 from src.engine.cursor import Cursor
 from src.engine.connection import Connection, connect
+from src.engine.functions import FunctionRegistry, CustomScalarFunc
+from src.engine.vtab import DynamicLibrary, VirtualTableModule, VirtualTable, VirtualTableCursor, IndexConstraint
 
 # Ext
 from src.ext.json import JsonValue, parse_json, sql_json_extract, sql_json_array_length, sql_json_type, sql_json_valid
