@@ -87,7 +87,7 @@ The test harness ([`tests/harness.mojo`](../tests/harness.mojo)) and 10 individu
 
 ### Test Execution Command
 ```bash
-source /home/tasahi/miniconda/bin/activate moj
+source conda/bin/activate moj
 bash tests/run_tests.sh
 ```
 

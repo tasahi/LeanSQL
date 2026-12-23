@@ -29,7 +29,7 @@ Compile `leansql.so` using the Mojo compiler:
 
 ```bash
 # 1. Activate Mojo environment
-source /home/tasahi/miniconda/bin/activate moj
+source conda/bin/activate moj
 
 # 2. Build the shared library extension
 mojo build --emit shared-lib -I . src/interop/py_export.mojo -o leansql.so

@@ -194,26 +194,64 @@ def eval_expr_row( expr: Expr, row: Row, col_names: List[String],
             elif op == "->>":
                 return sql_json_extract(left.to_string(), right.to_string(), True)
             elif op == "=":
+                if left.type_tag == SQLITE_BLOB and right.type_tag == SQLITE_BLOB:
+                    if len(left.blob_val) != len(right.blob_val):
+                        return Value.of_int(0)
+                    for bi in range(len(left.blob_val)):
+                        if left.blob_val[bi] != right.blob_val[bi]:
+                            return Value.of_int(0)
+                    return Value.of_int(1)
                 if (left.type_tag == SQLITE_INTEGER or left.type_tag == SQLITE_FLOAT) and (right.type_tag == SQLITE_INTEGER or right.type_tag == SQLITE_FLOAT):
                     return Value.of_int(Int64(1 if left.to_float() == right.to_float() else 0))
                 return Value.of_int(Int64(1 if left.to_string() == right.to_string() else 0))
             elif op == "!=":
+                if left.type_tag == SQLITE_BLOB and right.type_tag == SQLITE_BLOB:
+                    if len(left.blob_val) != len(right.blob_val):
+                        return Value.of_int(1)
+                    for bi in range(len(left.blob_val)):
+                        if left.blob_val[bi] != right.blob_val[bi]:
+                            return Value.of_int(1)
+                    return Value.of_int(0)
                 if (left.type_tag == SQLITE_INTEGER or left.type_tag == SQLITE_FLOAT) and (right.type_tag == SQLITE_INTEGER or right.type_tag == SQLITE_FLOAT):
                     return Value.of_int(Int64(1 if left.to_float() != right.to_float() else 0))
                 return Value.of_int(Int64(1 if left.to_string() != right.to_string() else 0))
             elif op == "<":
+                if left.type_tag == SQLITE_BLOB and right.type_tag == SQLITE_BLOB:
+                    var min_l = len(left.blob_val) if len(left.blob_val) < len(right.blob_val) else len(right.blob_val)
+                    for bi in range(min_l):
+                        if left.blob_val[bi] != right.blob_val[bi]:
+                            return Value.of_int(Int64(1 if left.blob_val[bi] < right.blob_val[bi] else 0))
+                    return Value.of_int(Int64(1 if len(left.blob_val) < len(right.blob_val) else 0))
                 if left.type_tag == SQLITE_TEXT and right.type_tag == SQLITE_TEXT:
                     return Value.of_int(Int64(1 if left.text_val < right.text_val else 0))
                 return Value.of_int(Int64(1 if left.to_float() < right.to_float() else 0))
             elif op == "<=":
+                if left.type_tag == SQLITE_BLOB and right.type_tag == SQLITE_BLOB:
+                    var min_l = len(left.blob_val) if len(left.blob_val) < len(right.blob_val) else len(right.blob_val)
+                    for bi in range(min_l):
+                        if left.blob_val[bi] != right.blob_val[bi]:
+                            return Value.of_int(Int64(1 if left.blob_val[bi] < right.blob_val[bi] else 0))
+                    return Value.of_int(Int64(1 if len(left.blob_val) <= len(right.blob_val) else 0))
                 if left.type_tag == SQLITE_TEXT and right.type_tag == SQLITE_TEXT:
                     return Value.of_int(Int64(1 if left.text_val <= right.text_val else 0))
                 return Value.of_int(Int64(1 if left.to_float() <= right.to_float() else 0))
             elif op == ">":
+                if left.type_tag == SQLITE_BLOB and right.type_tag == SQLITE_BLOB:
+                    var min_l = len(left.blob_val) if len(left.blob_val) < len(right.blob_val) else len(right.blob_val)
+                    for bi in range(min_l):
+                        if left.blob_val[bi] != right.blob_val[bi]:
+                            return Value.of_int(Int64(1 if left.blob_val[bi] > right.blob_val[bi] else 0))
+                    return Value.of_int(Int64(1 if len(left.blob_val) > len(right.blob_val) else 0))
                 if left.type_tag == SQLITE_TEXT and right.type_tag == SQLITE_TEXT:
                     return Value.of_int(Int64(1 if left.text_val > right.text_val else 0))
                 return Value.of_int(Int64(1 if left.to_float() > right.to_float() else 0))
             elif op == ">=":
+                if left.type_tag == SQLITE_BLOB and right.type_tag == SQLITE_BLOB:
+                    var min_l = len(left.blob_val) if len(left.blob_val) < len(right.blob_val) else len(right.blob_val)
+                    for bi in range(min_l):
+                        if left.blob_val[bi] != right.blob_val[bi]:
+                            return Value.of_int(Int64(1 if left.blob_val[bi] > right.blob_val[bi] else 0))
+                    return Value.of_int(Int64(1 if len(left.blob_val) >= len(right.blob_val) else 0))
                 if left.type_tag == SQLITE_TEXT and right.type_tag == SQLITE_TEXT:
                     return Value.of_int(Int64(1 if left.text_val >= right.text_val else 0))
                 return Value.of_int(Int64(1 if left.to_float() >= right.to_float() else 0))

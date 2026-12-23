@@ -19,7 +19,7 @@ except Exception:
     import ctypes.util
     _found = (
         ctypes.util.find_library("sqlite3")
-        or "/home/tasahi/miniconda/envs/moj/lib/libsqlite3.so"
+        or "conda/envs/moj/lib/libsqlite3.so"
         or "/lib/x86_64-linux-gnu/libsqlite3.so.0"
         or "libsqlite3.so.0"
     )
@@ -102,6 +102,24 @@ if _lib is not None:
     _lib.sqlite3_column_text.argtypes = [ctypes.c_void_p, ctypes.c_int]
     _lib.sqlite3_column_text.restype = ctypes.c_char_p
 
+    if hasattr(_lib, "sqlite3_column_blob"):
+        _lib.sqlite3_column_blob.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        _lib.sqlite3_column_blob.restype = ctypes.c_void_p
+
+    if hasattr(_lib, "sqlite3_column_bytes"):
+        _lib.sqlite3_column_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        _lib.sqlite3_column_bytes.restype = ctypes.c_int
+
+    if hasattr(_lib, "sqlite3_bind_blob"):
+        _lib.sqlite3_bind_blob.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        _lib.sqlite3_bind_blob.restype = ctypes.c_int
+
     _lib.sqlite3_errmsg.argtypes = [ctypes.c_void_p]
     _lib.sqlite3_errmsg.restype = ctypes.c_char_p
 
@@ -137,7 +155,9 @@ class Cursor:
         if parameters:
             # Bind parameters via basic string substitution if provided
             for p in parameters:
-                if isinstance(p, str):
+                if isinstance(p, (bytes, bytearray)):
+                    sql = sql.replace("?", f"X'{bytes(p).hex()}'", 1)
+                elif isinstance(p, str):
                     sql = sql.replace("?", f"'{p}'", 1)
                 elif p is None:
                     sql = sql.replace("?", "NULL", 1)
@@ -194,6 +214,13 @@ class Cursor:
                 elif t == SQLITE_TEXT:
                     txt = _lib.sqlite3_column_text(self._stmt, i)
                     row.append(txt.decode("utf-8") if txt else "")
+                elif t == SQLITE_BLOB:
+                    if hasattr(_lib, "sqlite3_column_blob") and hasattr(_lib, "sqlite3_column_bytes"):
+                        n_bytes = _lib.sqlite3_column_bytes(self._stmt, i)
+                        ptr = _lib.sqlite3_column_blob(self._stmt, i)
+                        row.append(ctypes.string_at(ptr, n_bytes) if ptr and n_bytes > 0 else b"")
+                    else:
+                        row.append(b"")
                 elif t == SQLITE_NULL:
                     row.append(None)
                 else:

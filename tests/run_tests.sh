@@ -3,7 +3,7 @@ set -e
 
 # Activate conda mojo environment if not already activated
 if [ -z "$CONDA_PREFIX" ] || [ "$CONDA_DEFAULT_ENV" != "moj" ]; then
-    source /home/tasahi/miniconda/bin/activate moj
+    source conda/bin/activate moj
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -110,6 +110,7 @@ comptime TK_ARROW = 226
 comptime TK_ARROW_TEXT = 227
 comptime TK_VIRTUAL = 228
 comptime TK_USING = 229
+comptime TK_BLOB = 230
 comptime TK_EOF = 199
 
 
@@ -269,6 +270,18 @@ def tokenize_sql(sql: String) raises -> List[Token]:
                 tokens.append(Token(TK_FLOAT, num_str))
             else:
                 tokens.append(Token(TK_INTEGER, num_str))
+            continue
+
+        # 5b. Hex blob literals: X'...' or x'...'
+        if (c == 88 or c == 120) and i + 1 < n and bytes[i + 1] == 39:
+            var hex_str = String()
+            i += 2
+            while i < n and bytes[i] != 39:
+                hex_str += chr(Int(bytes[i]))
+                i += 1
+            if i < n and bytes[i] == 39:
+                i += 1
+            tokens.append(Token(TK_BLOB, hex_str))
             continue
 
         # 6. Keywords & Identifiers

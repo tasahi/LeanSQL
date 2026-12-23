@@ -88,6 +88,23 @@ class TestLeanSQLPythonDriver(unittest.TestCase):
         self.assertEqual(rows[1][1], 2)
         self.assertEqual(rows[1][2], 95000.0)
 
+    def test_blob_round_trip(self):
+        self.cur.execute("CREATE TABLE assets (id INT, data BLOB)")
+        vp_218 = bytes((i * 37) & 0xFF for i in range(218))
+        big_4k = bytes((i * 13 + 7) & 0xFF for i in range(4096))
+
+        self.cur.execute("INSERT INTO assets VALUES (?, ?)", (1, vp_218))
+        self.cur.execute("INSERT INTO assets VALUES (?, ?)", (2, big_4k))
+
+        self.cur.execute("SELECT id, data FROM assets ORDER BY id")
+        rows = self.cur.fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][0], 1)
+        self.assertIsInstance(rows[0][1], bytes)
+        self.assertEqual(rows[0][1], vp_218)
+        self.assertEqual(rows[1][0], 2)
+        self.assertEqual(rows[1][1], big_4k)
+
 
 if __name__ == "__main__":
     print("=======================================================")

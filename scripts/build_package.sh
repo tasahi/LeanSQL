@@ -59,10 +59,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Activate the 'moj' conda environment if not already active
-if [[ "${CONDA_DEFAULT_ENV:-}" != "moj" ]] && [[ -f /home/tasahi/miniconda/bin/activate ]]; then
+if [[ "${CONDA_DEFAULT_ENV:-}" != "moj" ]] && [[ -f conda/bin/activate ]]; then
     set +u
     # shellcheck disable=SC1091
-    source /home/tasahi/miniconda/bin/activate moj
+    source conda/bin/activate moj
     set -u
 fi
 

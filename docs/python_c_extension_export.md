@@ -104,8 +104,8 @@ def PyInit_leansql() abi("C") -> PythonObject:
 To compile the shared object library:
 
 ```bash
-source /home/tasahi/miniconda/bin/activate moj
-mojo build --emit shared-lib -I . -Xlinker -L/home/tasahi/miniconda/envs/moj/lib -Xlinker -lsqlite3 src/interop/py_export.mojo -o leansql.so
+source conda/bin/activate moj
+mojo build --emit shared-lib -I . -Xlinker -Lconda/envs/moj/lib -Xlinker -lsqlite3 src/interop/py_export.mojo -o leansql.so
 ```
 
 ---

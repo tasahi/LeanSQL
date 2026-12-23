@@ -30,7 +30,9 @@ class Cursor:
     def execute(self, sql: str, parameters=None) -> "Cursor":
         if parameters:
             for p in parameters:
-                if isinstance(p, str):
+                if isinstance(p, (bytes, bytearray)):
+                    sql = sql.replace("?", f"X'{bytes(p).hex()}'", 1)
+                elif isinstance(p, str):
                     sql = sql.replace("?", f"'{p}'", 1)
                 elif p is None:
                     sql = sql.replace("?", "NULL", 1)

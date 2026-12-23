@@ -21,6 +21,7 @@ struct CStatementContext(Copyable, Movable):
     var cur_row_idx: Int
     var is_done: Bool
     var last_err: String
+    var bound_blobs: List[List[UInt8]]
 
     def __init__(out self, sql: String):
         self.sql = sql
@@ -29,6 +30,7 @@ struct CStatementContext(Copyable, Movable):
         self.cur_row_idx = -1
         self.is_done = False
         self.last_err = ""
+        self.bound_blobs = List[List[UInt8]]()
 
     def __init__(out self, *, deinit move: Self):
         self.sql = move.sql^
@@ -37,6 +39,7 @@ struct CStatementContext(Copyable, Movable):
         self.cur_row_idx = move.cur_row_idx
         self.is_done = move.is_done
         self.last_err = move.last_err^
+        self.bound_blobs = move.bound_blobs^
 
     def __init__(out self, *, copy: Self):
         self.sql = copy.sql
@@ -45,6 +48,7 @@ struct CStatementContext(Copyable, Movable):
         self.cur_row_idx = copy.cur_row_idx
         self.is_done = copy.is_done
         self.last_err = copy.last_err
+        self.bound_blobs = copy.bound_blobs.copy()
 
     def step(mut self) -> Int:
         if self.is_done:
@@ -92,6 +96,36 @@ struct CStatementContext(Copyable, Movable):
         if col < 0 or col >= len(self.rows[self.cur_row_idx].values):
             return ""
         return self.rows[self.cur_row_idx].values[col].to_string()
+
+    def column_blob(self, col: Int) -> List[UInt8]:
+        """ Returns the raw byte buffer for a BLOB or TEXT column."""
+        if self.cur_row_idx < 0 or self.cur_row_idx >= len(self.rows):
+            return List[UInt8]()
+        if col < 0 or col >= len(self.rows[self.cur_row_idx].values):
+            return List[UInt8]()
+        return self.rows[self.cur_row_idx].values[col].to_blob()
+
+    def column_bytes(self, col: Int) -> Int:
+        """ Returns the byte length of a BLOB or TEXT column."""
+        if self.cur_row_idx < 0 or self.cur_row_idx >= len(self.rows):
+            return 0
+        if col < 0 or col >= len(self.rows[self.cur_row_idx].values):
+            return 0
+        var val = self.rows[self.cur_row_idx].values[col]
+        if val.type_tag == SQLITE_BLOB:
+            return len(val.blob_val)
+        elif val.type_tag == SQLITE_TEXT:
+            return val.text_val.byte_length()
+        return 0
+
+    def bind_blob(mut self, param_idx: Int, data: List[UInt8]) -> Int:
+        """ Binds a binary BLOB parameter at 1-based `param_idx`."""
+        if param_idx < 1:
+            return SQLITE_RANGE
+        while len(self.bound_blobs) < param_idx:
+            self.bound_blobs.append(List[UInt8]())
+        self.bound_blobs[param_idx - 1] = data.copy()
+        return SQLITE_OK
 
 
 struct CDatabaseContext(Copyable, Movable):
@@ -165,3 +199,18 @@ def sqlite3_sourceid() -> String:
 
 def sqlite3_libversion_number() -> Int:
     return 3045000
+
+
+def sqlite3_column_blob(stmt: CStatementContext, col: Int) -> List[UInt8]:
+    """ Returns the raw byte buffer for column `col` of `stmt`."""
+    return stmt.column_blob(col)
+
+
+def sqlite3_column_bytes(stmt: CStatementContext, col: Int) -> Int:
+    """ Returns the byte length for column `col` of `stmt`."""
+    return stmt.column_bytes(col)
+
+
+def sqlite3_bind_blob(mut stmt: CStatementContext, param_idx: Int, data: List[UInt8]) -> Int:
+    """ Binds a binary BLOB parameter to `stmt` at 1-based `param_idx`."""
+    return stmt.bind_blob(param_idx, data)

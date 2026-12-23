@@ -67,7 +67,9 @@ int64_t sqlite3_column_int64(sqlite3_stmt *pStmt, int iCol);
 int sqlite3_column_int(sqlite3_stmt *pStmt, int iCol);
 double sqlite3_column_double(sqlite3_stmt *pStmt, int iCol);
 const char *sqlite3_column_text(sqlite3_stmt *pStmt, int iCol);
+const void *sqlite3_column_blob(sqlite3_stmt *pStmt, int iCol);
 int sqlite3_column_bytes(sqlite3_stmt *pStmt, int iCol);
+int sqlite3_bind_blob(sqlite3_stmt *pStmt, int iCol, const void *zData, int nData, void(*xDel)(void*));
 
 /* Error Handling & Diagnostics */
 const char *sqlite3_errmsg(sqlite3 *pDb);

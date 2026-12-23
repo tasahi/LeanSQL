@@ -9,8 +9,8 @@ tags:
   - roadmap
   - parity
   - pure-mojo
-version: "1.0"
-last_updated: "2026-09-16"
+version: "1.1"
+last_updated: "2026-12-23"
 status: active
 ---
 
@@ -79,9 +79,78 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 - **C SQLite Equivalent**: C applications can register dynamic custom collation callbacks (e.g. locale-specific ICU collations).
 - **Priority**: Low.
 
+### Gap 4: Multi-Page B-Tree & Overflow Page Disk Persistence
+- **Current State in Mojo**: `_save_to_disk()` in `src/engine/connection.mojo` writes a single 4 KB leaf page per table (`total_pages = 1 + n_tables`), and `_load_from_disk()` only walks single-level leaf pages.
+- **C SQLite Equivalent**: `btree.c` / `pager.c` support multi-level interior B-tree pages (page splits/merges) and overflow page chains for large rows exceeding `max_local` payload size.
+- **Impact**: Prevents opening, querying, or persisting multi-MB SQLite 3 databases with interior B-tree pages or multi-KB rows (e.g. `simop`'s 13 MB `OpenSim.db` with 29 tables and multi-KB binary `assets` rows).
+- **Priority**: **High**.
+
+### Gap 5: First-Class `SQLITE_BLOB` Value Representation
+- **Current State in Mojo**: `Value` in `src/engine/row.mojo` stores only `Int64`, `Float64`, and `String` (`SQLITE_NULL`, `SQLITE_INTEGER`, `SQLITE_FLOAT`, `SQLITE_TEXT`), without a `blob_val: List[UInt8]` / `SQLITE_BLOB` payload.
+- **C SQLite Equivalent**: Full binary `BLOB` storage and retrieval (`sqlite3_column_blob`, `sqlite3_column_bytes`, `sqlite3_bind_blob`) with zero-copy or byte-buffer semantics.
+- **Impact**: Binary columns (e.g. `avatarappearance.VisualParams`, `TextureEntry`, `assets.Data`) cannot be stored or round-tripped natively as `bytes` without hex-encoding workarounds.
+- **Priority**: **High**.
+
+### Gap 6: Multi-Connection / Multi-Thread Concurrency & Cache Coherence
+- **Current State in Mojo**: Each `Connection` loads all tables into in-memory `MemBTree` instances on open and rewrites the entire file on `_save_to_disk()`, with no `file_change_counter` cache invalidation, lock-coordinated reload, or WAL reader/writer concurrency.
+- **C SQLite Equivalent**: Page-level cache invalidation via `file_change_counter`, POSIX/file lock coordination (`SHARED`, `RESERVED`, `PENDING`, `EXCLUSIVE`), and WAL concurrent reads/writes.
+- **Impact**: Multi-threaded applications (e.g. a Mojo simulation loop and a Python FastAPI thread sharing a database file) risk stale reads or lost writes if opening separate `LeanSQL` connections.
+- **Priority**: **High**.
+
+### Gap 7: Full Python DB-API 2.0 & SQLAlchemy Dialect Compatibility
+- **Current State in Mojo**: `leansqlean_driver.py` and `leansql.py` use string-interpolated `?` parameter substitution (unsafe for quotes and binary blobs), do not populate `cursor.description`, and lack full `sqlite3_bind_*` / SQLAlchemy `pysqlite` dialect compatibility.
+- **C SQLite Equivalent**: `sqlite3` standard library module with native prepared-statement parameter binding, column metadata (`cursor.description`), and full SQLAlchemy `sqlite:///...` support.
+- **Priority**: **Medium**.
+
+### Gap 8: Mojo 1.2 Compiler Warning Cleanup
+- **Current State in Mojo**: Compiling under Mojo 1.2.0 (`2016d0cd`) succeeds, but emits redundant `^` transfer warnings on borrowed arguments in `src/engine/connection.mojo` and `src/sql/parser.mojo`.
+- **Priority**: **Low**.
+
 ---
 
-## 3. Verification & Quality Metrics
+## 3. Suggested Implementation Plan (Roadmap to Full Production SQLite Parity)
+
+### Phase 1: First-Class `SQLITE_BLOB` & `X'...'` Hex Literals
+- **Targets**: `src/engine/row.mojo`, `src/storage/record.mojo`, `src/storage/serial.mojo`, `src/sql/tokenizer.mojo`, `src/interop/c_api.mojo`, `src/interop/py_export.mojo`, `leansql.py`
+- **Deliverables**:
+  - Add `blob_val: List[UInt8]` and `Value.of_blob(...)` (`SQLITE_BLOB`) to `Value`.
+  - Support `X'...'` / `x'...'` hex literal tokens in `tokenizer.mojo`.
+  - Implement `sqlite3_column_blob`, `sqlite3_column_bytes`, and `sqlite3_bind_blob` in `c_api.mojo` and `bytes` marshaling in `py_export.mojo` / `leansql.py`.
+- **Verification**: Unit tests for `INSERT`/`SELECT` of binary payloads (e.g. 218-byte `VisualParams` and multi-KB PNG/J2C blobs) round-tripping without hex workarounds.
+
+### Phase 2: Multi-Page B-Tree & Overflow Page Persistence
+- **Targets**: `src/storage/btree.mojo`, `src/storage/btree_cell.mojo`, `src/vfs/pager.mojo`, `src/engine/connection.mojo`
+- **Deliverables**:
+  - Implement interior B-tree page traversal and page splitting in `btree.mojo` / `connection.mojo` so tables are not limited to a single 4 KB leaf page.
+  - Implement overflow page chains for records exceeding `max_local` payload size.
+  - Update `_load_from_disk()` and `_save_to_disk()` to read/write multi-level B-trees and overflow pages.
+- **Verification**: Open and query a real multi-MB SQLite 3 database (e.g. `simop`'s 13 MB `OpenSim.db` with 29 tables and 433 `assets` rows) and verify 100% row/byte parity against `sqlite3`.
+
+### Phase 3: Multi-Connection Concurrency, Cache Coherence & WAL Mode
+- **Targets**: `src/vfs/vfs_os.mojo`, `src/vfs/pager.mojo`, `src/vfs/journal.mojo`, `src/engine/connection.mojo`
+- **Deliverables**:
+  - Check `file_change_counter` in the 100-byte header before reads and reload dirty/stale pages under VFS lock coordination.
+  - Implement `PRAGMA journal_mode=WAL` (`-wal` frame log and `-shm` index) for concurrent readers alongside an active writer.
+- **Verification**: Concurrent multi-thread / multi-process read+write stress test without stale reads or lost updates.
+
+### Phase 4: Full Python DB-API 2.0 & SQLAlchemy Compatibility
+- **Targets**: `src/interop/c_api.mojo`, `src/interop/py_export.mojo`, `leansql.py`, `leansqlean_driver.py`
+- **Deliverables**:
+  - Replace string-interpolated `?` substitution with native `sqlite3_bind_*` parameter binding.
+  - Populate `cursor.description` from `sqlite3_column_name` / `sqlite3_column_type`.
+  - Verify SQLAlchemy `create_engine` / `Session` CRUD operations work against `leansql` as a drop-in `pysqlite` module.
+- **Verification**: Run SQLAlchemy ORM CRUD tests (`UserAccount`, `InventoryFolder`, `AvatarAppearance`, `SceneObject` models) against `leansql`.
+
+### Phase 5: Mojo 1.2 Warning Cleanup & Real-World Integration Testing
+- **Targets**: `src/engine/connection.mojo`, `src/sql/parser.mojo`, `tests/`
+- **Deliverables**:
+  - Remove redundant `^` transfers on borrowed arguments for a zero-warning Mojo 1.2.0 build.
+  - Add an end-to-end integration test simulating `simop` (concurrent Mojo engine + Python FastAPI thread + BLOBs + multi-table queries).
+- **Verification**: `bash tests/run_tests.sh` passes 100% with zero compiler warnings.
+
+---
+
+## 4. Verification & Quality Metrics
 
 - **Pure-Mojo Ratio**: **100% Pure Mojo** (Zero C dependencies or runtime fallbacks).
 - **Master Test Runner**: **24 Test Suites** spanning **340 / 340 Test Assertions Passing (100% Success)**.

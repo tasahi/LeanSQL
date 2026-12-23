@@ -62,6 +62,7 @@ from src.sql.tokenizer import (
     TK_INTEGER,
     TK_FLOAT,
     TK_STRING,
+    TK_BLOB,
     TK_COMMA,
     TK_SEMI,
     TK_LP,
@@ -870,6 +871,33 @@ def parse_expr_atom(tokens: List[Token], mut pos: Int) raises -> Expr:
     if t.token_type == TK_STRING:
         pos += 1
         return Expr.literal(Value.of_text(t.text))
+
+    # 4b. Hex Blob literal (X'...')
+    if t.token_type == TK_BLOB:
+        pos += 1
+        var b = t.text.as_bytes()
+        var blob_bytes = List[UInt8](capacity=len(b) // 2)
+        var bi = 0
+        while bi + 1 < len(b):
+            var c_hi = b[bi]
+            var c_lo = b[bi + 1]
+            var hi = 0
+            if c_hi >= 48 and c_hi <= 57:
+                hi = Int(c_hi - 48)
+            elif c_hi >= 97 and c_hi <= 102:
+                hi = Int(c_hi - 97 + 10)
+            elif c_hi >= 65 and c_hi <= 70:
+                hi = Int(c_hi - 65 + 10)
+            var lo = 0
+            if c_lo >= 48 and c_lo <= 57:
+                lo = Int(c_lo - 48)
+            elif c_lo >= 97 and c_lo <= 102:
+                lo = Int(c_lo - 97 + 10)
+            elif c_lo >= 65 and c_lo <= 70:
+                lo = Int(c_lo - 65 + 10)
+            blob_bytes.append(UInt8((hi << 4) | lo))
+            bi += 2
+        return Expr.literal(Value.of_blob(blob_bytes^))
 
     # 5. Star (*)
     if t.token_type == TK_STAR:

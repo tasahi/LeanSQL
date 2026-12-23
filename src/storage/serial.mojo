@@ -70,6 +70,9 @@ def get_serial_type(val: Value) -> UInt32:
     if val.type_tag == SQLITE_TEXT:
         var n_bytes = UInt32(len(val.text_val.as_bytes()))
         return 13 + 2 * n_bytes
+    if val.type_tag == SQLITE_BLOB:
+        var n_bytes = UInt32(len(val.blob_val))
+        return 12 + 2 * n_bytes
     return 0
 
 
@@ -145,6 +148,12 @@ def encode_value[origin: Origin[mut=True]](val: Value, p: Pointer[UInt8, origin]
             p[unsafe_offset=i] = bytes[i]
         return n
 
+    if val.type_tag == SQLITE_BLOB:
+        var n = len(val.blob_val)
+        for i in range(n):
+            p[unsafe_offset=i] = val.blob_val[i]
+        return n
+
     return 0
 
 
@@ -188,6 +197,12 @@ def decode_value[origin: Origin](serial_type: UInt32, p: Pointer[UInt8, origin])
         var uv = (UInt64(p[unsafe_offset=0]) << 56) | (UInt64(p[unsafe_offset=1]) << 48) | (UInt64(p[unsafe_offset=2]) << 40) | (UInt64(p[unsafe_offset=3]) << 32) | (UInt64(p[unsafe_offset=4]) << 24) | (UInt64(p[unsafe_offset=5]) << 16) | (UInt64(p[unsafe_offset=6]) << 8) | UInt64(p[unsafe_offset=7])
         var f_val = bitcast[DType.float64](uv)
         return Value.of_float(f_val)
+    if serial_type >= 12 and (serial_type % 2 == 0):
+        var blob_len = Int((serial_type - 12) // 2)
+        var buf = List[UInt8](capacity=blob_len)
+        for i in range(blob_len):
+            buf.append(p[unsafe_offset=i])
+        return Value.of_blob(buf^)
     if serial_type >= 13 and (serial_type % 2 == 1):
         # UTF-8 Text string
         var str_len = Int((serial_type - 13) // 2)

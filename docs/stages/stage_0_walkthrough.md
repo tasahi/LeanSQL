@@ -43,7 +43,7 @@ The source code is organized in [`src`](../src):
 ### 3. C-FFI Interop Layer ([`c_api.mojo`](../src/interop/c_api.mojo))
 - High-performance direct calls via `std.ffi.external_call` without overhead.
 - Safe dynamic memory allocation via `std.memory.alloc`.
-- Linked dynamically to `libsqlite3.so` in `/home/tasahi/miniconda/envs/moj/lib`.
+- Linked dynamically to `libsqlite3.so` in `conda/envs/moj/lib`.
 
 ---
 
@@ -51,7 +51,7 @@ The source code is organized in [`src`](../src):
 
 All tests run and pass cleanly in the Anaconda environment:
 ```bash
-source /home/tasahi/miniconda/bin/activate moj
+source conda/bin/activate moj
 ```
 
 ### 1. Connection Test ([`test_connect.mojo`](../tests/test_connect.mojo))

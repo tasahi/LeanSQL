@@ -93,6 +93,8 @@ def sql_length(args: List[Value]) -> Value:
     var v = args[0]
     if v.type_tag == SQLITE_TEXT:
         return Value.of_int(Int64(v.text_val.byte_length()))
+    elif v.type_tag == SQLITE_BLOB:
+        return Value.of_int(Int64(len(v.blob_val)))
     elif v.type_tag == SQLITE_INTEGER:
         return Value.of_int(Int64(String(v.int_val).byte_length()))
     elif v.type_tag == SQLITE_FLOAT:

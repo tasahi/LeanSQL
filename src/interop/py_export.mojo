@@ -11,6 +11,7 @@ from std.python.bindings import PythonModuleBuilder
 from src.core.types import MutAnyOrigin
 from src.engine.connection import connect, Connection
 from src.engine.row import Value, Row
+from src.ext.crypto import hex_encode
 
 
 def parse_handle_address(obj: PythonObject) -> Int:
@@ -94,6 +95,9 @@ def leansql_fetch_all(target_obj: PythonObject, sql_obj: PythonObject) raises ->
                 py_row.append(PythonObject(row.values[c_idx].to_int()))
             elif row.values[c_idx].type_tag == 2: # SQLITE_FLOAT
                 py_row.append(PythonObject(row.values[c_idx].to_float()))
+            elif row.values[c_idx].type_tag == 4: # SQLITE_BLOB
+                var hex_s = hex_encode(row.values[c_idx].blob_val)
+                py_row.append(Python.evaluate("bytes.fromhex")(hex_s))
             else:
                 py_row.append(PythonObject(row.values[c_idx].to_string()))
         py_list.append(Python.evaluate("tuple")(py_row))
