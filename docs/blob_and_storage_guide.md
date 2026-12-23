@@ -61,10 +61,10 @@ def main() raises:
 
 ## 3. Reading & Writing `BLOB`s in Python
 
-Both `leansql.py` and `leansqlean_driver.py` accept Python `bytes` / `bytearray` parameters and return `bytes` for `BLOB` columns:
+`leansql.py` accepts Python `bytes` / `bytearray` / `memoryview` parameters and returns `bytes` for `BLOB` columns (`leansqlean_driver` is a deprecated alias of the same module):
 
 ```python
-import leansqlean_driver as leansql
+import leansql
 
 con = leansql.connect("app.db")
 cur = con.cursor()
@@ -101,7 +101,7 @@ LeanSQL supports multiple concurrent connections to the same `.db` file with aut
 
 ## 6. Python DB-API 2.0 & SQLAlchemy Usage
 
-`leansql.py` provides full DB-API 2.0 compatibility (`apilevel = "2.0"`, `paramstyle = "qmark"`, `cursor.description`, native `sqlite3_bind_*` parameter binding) and can be passed directly to SQLAlchemy's `sqlite` dialect:
+`leansql.py` provides DB-API 2.0 compatibility (`apilevel = "2.0"`, `paramstyle = "qmark"`, `cursor.description`, parameters bound natively by the engine) and can be passed directly to SQLAlchemy's `sqlite` dialect:
 
 ```python
 from sqlalchemy import create_engine

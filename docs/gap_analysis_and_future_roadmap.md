@@ -28,7 +28,7 @@ The LeanSQL pure-Mojo database engine currently delivers 100% functional impleme
 +---------------------------------------------------------------------------------------------------+
 |                                LeanSQL: Pure-Mojo Engine Architecture                             |
 +---------------------------------------------------------------------------------------------------+
-|  Python DB-API (leansql_driver.py) |  Interactive CLI (leansql.mojo) | C-ABI (include/leansql.h)  |
+|  Python DB-API (leansql.py)        |  Interactive CLI (leansql.mojo) | C-ABI (include/leansql.h)  |
 +---------------------------------------------------------------------------------------------------+
 |  SQL Parser & Lexer (parser.mojo)  |  Query Optimizer (optimizer)    |  VDBE VM (vdbe.mojo)       |
 +---------------------------------------------------------------------------------------------------+
@@ -52,7 +52,7 @@ The LeanSQL pure-Mojo database engine currently delivers 100% functional impleme
 | **Schema & PRAGMA** | `pragma.c`, `alter.c` | `src/engine/connection.mojo`, `src/engine/schema.mojo` | **Full Parity**: `table_info`, `index_list`, `user_version`, `sqlite_master`, `ALTER TABLE RENAME/ADD/DROP COLUMN`, virtual views (`CREATE VIEW / DROP VIEW`). |
 | **Interactive CLI Shell** | `shell.c` | `src/interop/cli.mojo`, `leansql.mojo` | **Full Parity**: Dot commands (`.help`, `.tables`, `.schema`, `.mode`, `.headers`, `.timer`, `.separator`, `.nullvalue`, `.read`, `.dump`, `.quit`), formatted output (`list`, `column`, `csv`, `line`). |
 | **C-ABI & Shared Library** | `sqlite3.h`, `main.c` | `src/interop/c_api.mojo`, `include/leansql.h` | **Not exported** (see Gap 11): `c_api.mojo` has Mojo-typed functions only (no `@export`/`abi("C")`), so `include/leansql.h` has no binary behind it. |
-| **Python DB-API Client** | `test_sqlite3.py` / `sqlite3` | `leansqlean_driver.py`, `src/interop/py_export.mojo`, `leansql.so` | **Partial** (see Gap 10): the driver works over the compiled extension, but `leansql.py` falls back to the system `libsqlite3` when `leansql.so` is absent, and `?` binding is string-spliced in Python. |
+| **Python DB-API Client** | `test_sqlite3.py` / `sqlite3` | `leansql.py`, `src/interop/py_export.mojo`, `_leansql.so` | **Drop-in for `sqlite3`** (Phase 7): engine-native parameter binding, `sqlite3` transaction/cursor semantics, SQLAlchemy ORM. Differentially tested against `sqlite3`. Python-defined SQL functions are not supported. |
 | **Full-Text Search (FTS)** | `fts5` / `leansql-text` | `src/ext/fts.mojo` | **Full Parity**: Alphanumeric tokenization, case-folding, `fts_match`, BM25 relevance ranking, `highlight()`, `snippet()`. |
 | **SIMD Vector Search** | `sqlite-vec` / `leansql-vector` | `src/ext/vector.mojo` | **Full Parity**: Float vector parsing, Cosine distance, Euclidean (L2) distance, Dot product, KNN nearest-neighbor search. |
 | **Virtual Tables & Extension Loader** | `vtab.c`, `os.c` | `src/engine/vtab.mojo`, `src/engine/connection.mojo`, `src/engine/functions.mojo` | **Full Parity**: `CREATE VIRTUAL TABLE ... USING`, `VirtualTableModule`, `VirtualTableCursor`, `IndexConstraint`, `load_extension` (`dlopen`/`dlsym`), and `register_function`. |
@@ -150,6 +150,11 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 
 ---
 
+### Phase 7: Python DB-API Driver on the LeanSQL Engine (**Completed** — see [phase_7_walkthrough.md](stages/phase_7_walkthrough.md))
+- **Why**: The Python tests had been passing against the system SQLite library, and the driver that really used LeanSQL spliced parameters into SQL text.
+- **Deliverables**: engine-native parameter binding (`?`, `?NNN`, `:name`); statement splitting; native module `_leansql`; `leansql.py` as a `sqlite3` drop-in; parser fixes for quoted names, PRAGMA schema prefixes and syntax errors.
+- **Verification**: Suite 34 (differential tests against `sqlite3`, engine-identity check, SQLAlchemy ORM CRUD); `bash tests/run_tests.sh` runs everything.
+
 ### Phase 6: SQLite File-Format Fidelity & Corruption Fixes (**Completed** — see [phase_6_walkthrough.md](stages/phase_6_walkthrough.md))
 - **Why**: A post-roadmap review checked LeanSQL-written files with the reference SQLite library. It found that opening and closing a real database corrupted it, and that DDL text, indexes, views and triggers were lost. It also found that uncommitted transactions were persisted on close and that duplicate `CREATE TABLE` produced an invalid schema.
 - **Deliverables**: original DDL preserved; index and autoindex b-trees written; views and triggers persisted; NOT NULL/UNIQUE/CHECK enforced atomically; INTEGER PRIMARY KEY semantics; transactions deferred to COMMIT; UTF-8-safe tokenizer and binder; validated WAL reading; SQLite-compatible `fcntl` locking with a rollback journal and hot-journal recovery; `dlopen` via `std.ffi.OwnedDLHandle`.
@@ -164,14 +169,12 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 - `BEFORE` triggers are stored but never fired. `ALTER TABLE RENAME COLUMN` does not rewrite dependent views or triggers.
 - **Priority**: **High**.
 
-### Gap 10: Python Layer Runs Against Real SQLite
-- `leansql.py` silently loads the system `libsqlite3` when `leansql.so` is missing, so the Phase 4 DB-API/SQLAlchemy tests passed against real SQLite.
-- `leansqlean_driver.py` substitutes `?` with `str.replace`, so a `?` inside a string literal consumes a parameter. `cursor.description` has no type codes.
-- `tests/interop/test_leansql_python_driver.py` imports a non-existent `leansql_driver` module, which stops `tests/run_tests.sh` after the Mojo suites. `test_python_interop.py` calls a removed `execute_count`.
-- **Priority**: **High**.
+### Gap 10: Python Layer Runs Against Real SQLite — **Resolved in Phase 7** ([phase_7_walkthrough.md](stages/phase_7_walkthrough.md))
+- `leansql.py` is now a single `sqlite3`-compatible driver over the native module `_leansql.so`, with no system-SQLite fallback. Parameters are bound by the engine, and Suite 34 compares its behaviour with `sqlite3` and runs SQLAlchemy ORM CRUD.
+- Still open: Python callables as SQL functions/aggregates/collations, `PARSE_DECLTYPES`, `backup()`/`iterdump()`.
 
 ### Gap 11: C-ABI Has No Exported Symbols
-- `include/leansql.h` declares `sqlite3_*` functions, but `c_api.mojo` exports none, so no C-callable library is built. The Python extension (`PyInit_leansql`) also shadows `leansql.py` when both sit in one directory.
+- `include/leansql.h` declares `sqlite3_*` functions, but `c_api.mojo` exports none, so no C-callable library is built. (The Python layer no longer depends on it, and the extension is now named `_leansql`, so it no longer shadows `leansql.py`.)
 - **Priority**: **Medium**.
 
 ### Gap 12: Concurrency Model
@@ -183,5 +186,6 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 ## 5. Verification & Quality Metrics
 
 - **Pure-Mojo Ratio**: **100% Pure Mojo** (Zero C dependencies or runtime fallbacks).
-- **Master Test Runner**: **33 Test Suites** spanning **507 / 507 Test Assertions Passing** with **0 compiler warnings**; Suite 33 verifies LeanSQL-written files with the reference SQLite library (`PRAGMA integrity_check`).
+- **Master Test Runner**: **33 Mojo Test Suites** spanning **507 / 507 Test Assertions Passing** with **0 compiler warnings**; Suite 33 verifies LeanSQL-written files with the reference SQLite library (`PRAGMA integrity_check`).
+- **Python**: `bash tests/run_tests.sh` builds `_leansql.so` and runs the DB-API tests; Suite 34 runs differential scenarios against `sqlite3` plus SQLAlchemy ORM CRUD.
 - **Supported Platforms**: Native Linux (`x86_64`, `aarch64`), Windows WSL, and Python DB-API bindings.

@@ -30,7 +30,7 @@ status: active
 | **[Virtual Tables & Dynamic Extensions](virtual_tables_and_extensions.md)** | Virtual table subsystem, dynamic linking, and UDFs. | `CREATE VIRTUAL TABLE ... USING`, module registration (`VirtualTableModule`), dynamic library loader (`dlopen`/`dlsym`), and thin-pointer custom scalar functions. |
 | **[Composite & Binary Extensions](composite_binary_extensions.md)** | Structured composite types within SQLite BLOBs. | SQLite JSONB binary tree packing, MessagePack (`sqlite-msgpack`), Protobuf wire extraction (`sqlite_protobuf`), and OGC WKB 2D Point geometries (SpatiaLite). |
 | **[Gap Analysis & Future Roadmap](gap_analysis_and_future_roadmap.md)** | Architectural comparison against canonical C SQLite. | Parity matrix with `sqlite3.c`, test pass metrics, pure-Mojo advantages, and future development phases. |
-| **[Python C-Extension Export](python_c_extension_export.md)** | Native Python module compilation guide. | Building `leansql.so` via Mojo's `PythonModuleBuilder` and drop-in `leansql_driver.py` DB-API 2.0 interface. |
+| **[Python C-Extension Export](python_c_extension_export.md)** | Native Python module compilation guide. | Building the native module `_leansql.so` via Mojo's `PythonModuleBuilder`, and the drop-in `leansql.py` DB-API 2.0 driver. |
 | **[Unimo UAST Integration](unimo_uast_integration.md)** | Multi-language AST alignment specification. | Mapping LeanSQL SQL AST and token structures to the Unimo Universal Abstract Syntax Tree specification. |
 | **[Transcription Roadmap & Strategy](transcription_roadmap.md)** | Incremental translation methodology. | Bottom-up transcription strategy from C SQLite to pure Mojo, differential verification, and API design. |
 | **[Mojo Transcription Feasibility Analysis](mojo_transcription.md)** | Systems programming feasibility study. | Technical hurdles of C SQLite translation: memory models, pointer arithmetic, VDBE registers, and ownership semantics. |
@@ -49,7 +49,7 @@ The complete evolutionary history of LeanSQL is documented across 14 development
 +---------------------------------------------------------------------------------------------------+
 |                                LeanSQL: Pure-Mojo Engine Architecture                             |
 +---------------------------------------------------------------------------------------------------+
-|  Python DB-API (leansql_driver.py) |  Interactive CLI (leansql.mojo) |  C-ABI (include/leansql.h) |
+|  Python DB-API (leansql.py)        |  Interactive CLI (leansql.mojo) |  C-ABI (include/leansql.h) |
 +---------------------------------------------------------------------------------------------------+
 |  SQL Parser & Lexer (parser.mojo)  |  Query Optimizer (optimizer)    |  VDBE VM (vdbe.mojo)       |
 +---------------------------------------------------------------------------------------------------+

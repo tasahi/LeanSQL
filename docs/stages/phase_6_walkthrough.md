@@ -60,4 +60,4 @@ indexes such as `ON t ("order")` index the column. Backtick/bracket identifiers,
 - `SELECT rowid` returns NULL, and views are stored and persisted but cannot be queried.
 - `BEFORE` triggers are stored but never fired. `ALTER TABLE RENAME COLUMN` does not rewrite views or triggers that reference the column.
 - Concurrency uses whole-file rewrites under an EXCLUSIVE lock (5 s busy timeout), so there is no reader/writer concurrency. LeanSQL's `journal_mode=WAL` writes a redundant, valid WAL copy, not real WAL.
-- The Python layer (`leansql.py` falling back to system `libsqlite3`, `leansqlean_driver.py` string-splicing `?`, the C-ABI having no exported symbols) is unchanged.
+- The Python layer is addressed in [Phase 7](phase_7_walkthrough.md). The C ABI still has no exported symbols.

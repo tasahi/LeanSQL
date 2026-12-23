@@ -1,5 +1,5 @@
-"""Comprehensive Verification of the LeanSQL Python Drop-in Driver (leansql_driver.py).
-Tests DB-API 2.0 interface compatibility over compiled native leansql.so.
+"""Comprehensive Verification of the LeanSQL Python Drop-in Driver (leansql.py).
+Tests DB-API 2.0 interface compatibility over the compiled native module _leansql.so.
 """
 
 import os
@@ -7,7 +7,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-import leansql_driver as leansql
+import leansql
 
 
 class TestLeanSQLPythonDriver(unittest.TestCase):
@@ -25,8 +25,8 @@ class TestLeanSQLPythonDriver(unittest.TestCase):
             os.remove(self.db_path)
 
     def test_version_info(self):
-        ver = leansql.sqlite_version()
-        self.assertIn("LeanSQL", ver)
+        self.assertIn("LeanSQL", leansql.leansql_version)
+        self.assertTrue(leansql._native.__file__.endswith("_leansql.so"))
 
     def test_create_and_insert(self):
         self.cur.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, salary REAL)")

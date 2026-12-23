@@ -18,7 +18,7 @@ Build LeanSQL precompiled Mojo package (.mojoc / .mojopkg) artifacts.
 Options:
   --out-dir <DIR>   Output directory (default: $REPO_ROOT/dist)
   --clean           Remove existing output directory before building
-  --shared-lib      Also build Python/C shared library (leansql.so)
+  --shared-lib      Also build the native Python module (_leansql.so) used by leansql.py
   --verify          Run an isolated smoke test against the generated package
   -h, --help        Show this help message
 EOF
@@ -58,11 +58,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Activate the 'moj' conda environment if not already active
-if [[ "${CONDA_DEFAULT_ENV:-}" != "moj" ]] && [[ -f conda/bin/activate ]]; then
+# Activate the 'mojo' conda environment if not already active (override with CONDA_ROOT)
+CONDA_ROOT="${CONDA_ROOT:-$HOME/conda}"
+if [[ "${CONDA_DEFAULT_ENV:-}" != "mojo" ]] && [[ -f "$CONDA_ROOT/bin/activate" ]]; then
     set +u
     # shellcheck disable=SC1091
-    source conda/bin/activate moj
+    source "$CONDA_ROOT/bin/activate" mojo
     set -u
 fi
 
@@ -112,8 +113,8 @@ done
 
 # 3. Optional shared library (leansql.so)
 if [[ "$BUILD_SHARED_LIB" -eq 1 ]]; then
-    SO_OUT="$OUT_DIR/leansql.so"
-    echo "[opt] Building shared library: $SO_OUT"
+    SO_OUT="$OUT_DIR/_leansql.so"
+    echo "[opt] Building native Python module: $SO_OUT (leansql.py loads it from dist/)"
     mojo build --emit shared-lib -I "$REPO_ROOT" "$REPO_ROOT/src/interop/py_export.mojo" -o "$SO_OUT"
 fi
 

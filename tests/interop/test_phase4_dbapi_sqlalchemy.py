@@ -25,7 +25,10 @@ class TestPhase4DBAPI(unittest.TestCase):
     def test_dbapi_module_attributes(self):
         self.assertEqual(leansql.apilevel, "2.0")
         self.assertEqual(leansql.paramstyle, "qmark")
-        self.assertEqual(leansql.sqlite_version_info, (3, 45, 0))
+        # Advertised SQLite dialect level: below 3.35 (no RETURNING) and 3.31 (no table_xinfo),
+        # so clients such as SQLAlchemy only use features the engine implements.
+        self.assertEqual(leansql.sqlite_version_info, (3, 30, 0))
+        self.assertEqual(leansql.sqlite_version, "3.30.0")
 
     def test_native_bind_and_description(self):
         self.cur.execute("CREATE TABLE items (id INT, name TEXT, data BLOB, note TEXT)")

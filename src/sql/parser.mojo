@@ -63,6 +63,7 @@ from src.sql.tokenizer import (
     TK_FLOAT,
     TK_STRING,
     TK_BLOB,
+    TK_VARIABLE,
     TK_COMMA,
     TK_SEMI,
     TK_LP,
@@ -809,6 +810,7 @@ struct CreateTriggerStmt(ImplicitlyCopyable, Copyable, Movable):
 
 
 comptime STMT_CREATE_VIRTUAL_TABLE = 16
+comptime STMT_NOOP = 17
 
 
 struct CreateVirtualTableStmt(ImplicitlyCopyable, Copyable, Movable):
@@ -969,6 +971,11 @@ def parse_expr_atom(tokens: List[Token], mut pos: Int) raises -> Expr:
             dq.op = "dq"
             return dq^
         return Expr.literal(Value.of_text(t.text))
+
+    # 4a. Unbound parameter (?, :name ...): NULL, as in SQLite when nothing is bound
+    if t.token_type == TK_VARIABLE:
+        pos += 1
+        return Expr.literal(Value.of_null())
 
     # 4b. Hex Blob literal (X'...')
     if t.token_type == TK_BLOB:
@@ -1967,10 +1974,12 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
                 var alias_name = String()
                 if pos < len(tokens) and tokens[pos].token_type == TK_AS:
                     pos += 1
-                    if pos < len(tokens) and tokens[pos].token_type == TK_ID:
+                    if pos < len(tokens) and (tokens[pos].token_type == TK_ID or tokens[pos].token_type == TK_STRING):
                         alias_name = tokens[pos].text
                         pos += 1
-                elif pos < len(tokens) and tokens[pos].token_type == TK_ID and tokens[pos].token_type != TK_FROM and tokens[pos].token_type != TK_COMMA:
+                    else:
+                        raise _syntax_error(tokens, pos)
+                elif pos < len(tokens) and (tokens[pos].token_type == TK_ID or (tokens[pos].token_type == TK_STRING and tokens[pos].double_quoted)):
                     alias_name = tokens[pos].text
                     pos += 1
                 select.columns.append(SelectColumn(col_expr, alias_name))
@@ -1978,6 +1987,14 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
                     pos += 1
                 else:
                     break
+            # Anything other than the next clause here means the column list did not parse;
+            # fail loudly instead of silently dropping the rest of the query (e.g. FROM).
+            if pos < len(tokens):
+                var nt = tokens[pos].token_type
+                if not (nt == TK_FROM or nt == TK_WHERE or nt == TK_GROUP or nt == TK_HAVING or nt == TK_ORDER
+                        or nt == TK_LIMIT or nt == TK_UNION or nt == TK_INTERSECT or nt == TK_EXCEPT
+                        or nt == TK_SEMI or nt == TK_EOF or nt == TK_RP):
+                    raise _syntax_error(tokens, pos)
 
         # FROM table [AS alias] or FROM (SELECT ...) [AS alias]
         if pos < len(tokens) and tokens[pos].token_type == TK_FROM:
@@ -2002,21 +2019,20 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
                     select.from_subquery.append(sub_ast.select_stmt[0].copy())
                 if pos < len(tokens) and tokens[pos].token_type == TK_AS:
                     pos += 1
-                    if pos < len(tokens) and tokens[pos].token_type == TK_ID:
+                    if pos < len(tokens) and (tokens[pos].token_type == TK_ID or tokens[pos].token_type == TK_STRING):
                         select.table_alias = tokens[pos].text
                         pos += 1
-                elif pos < len(tokens) and tokens[pos].token_type == TK_ID and tokens[pos].token_type != TK_WHERE and tokens[pos].token_type != TK_JOIN and tokens[pos].token_type != TK_INNER and tokens[pos].token_type != TK_LEFT and tokens[pos].token_type != TK_CROSS and tokens[pos].token_type != TK_ORDER and tokens[pos].token_type != TK_GROUP and tokens[pos].token_type != TK_LIMIT and tokens[pos].token_type != TK_UNION and tokens[pos].token_type != TK_INTERSECT and tokens[pos].token_type != TK_EXCEPT and tokens[pos].token_type != TK_SEMI:
+                elif pos < len(tokens) and (tokens[pos].token_type == TK_ID or (tokens[pos].token_type == TK_STRING and tokens[pos].double_quoted)) and tokens[pos].token_type != TK_WHERE and tokens[pos].token_type != TK_JOIN and tokens[pos].token_type != TK_INNER and tokens[pos].token_type != TK_LEFT and tokens[pos].token_type != TK_CROSS and tokens[pos].token_type != TK_ORDER and tokens[pos].token_type != TK_GROUP and tokens[pos].token_type != TK_LIMIT and tokens[pos].token_type != TK_UNION and tokens[pos].token_type != TK_INTERSECT and tokens[pos].token_type != TK_EXCEPT and tokens[pos].token_type != TK_SEMI:
                     select.table_alias = tokens[pos].text
                     pos += 1
-            elif pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                select.table_name = tokens[pos].text
-                pos += 1
+            elif pos < len(tokens) and (tokens[pos].token_type == TK_ID or (tokens[pos].token_type == TK_STRING and tokens[pos].double_quoted)):
+                select.table_name = _parse_object_name(tokens, pos)
                 if pos < len(tokens) and tokens[pos].token_type == TK_AS:
                     pos += 1
-                    if pos < len(tokens) and tokens[pos].token_type == TK_ID:
+                    if pos < len(tokens) and (tokens[pos].token_type == TK_ID or tokens[pos].token_type == TK_STRING):
                         select.table_alias = tokens[pos].text
                         pos += 1
-                elif pos < len(tokens) and tokens[pos].token_type == TK_ID and tokens[pos].token_type != TK_WHERE and tokens[pos].token_type != TK_JOIN and tokens[pos].token_type != TK_INNER and tokens[pos].token_type != TK_LEFT and tokens[pos].token_type != TK_CROSS and tokens[pos].token_type != TK_ORDER and tokens[pos].token_type != TK_GROUP and tokens[pos].token_type != TK_LIMIT and tokens[pos].token_type != TK_UNION and tokens[pos].token_type != TK_INTERSECT and tokens[pos].token_type != TK_EXCEPT and tokens[pos].token_type != TK_SEMI:
+                elif pos < len(tokens) and (tokens[pos].token_type == TK_ID or (tokens[pos].token_type == TK_STRING and tokens[pos].double_quoted)) and tokens[pos].token_type != TK_WHERE and tokens[pos].token_type != TK_JOIN and tokens[pos].token_type != TK_INNER and tokens[pos].token_type != TK_LEFT and tokens[pos].token_type != TK_CROSS and tokens[pos].token_type != TK_ORDER and tokens[pos].token_type != TK_GROUP and tokens[pos].token_type != TK_LIMIT and tokens[pos].token_type != TK_UNION and tokens[pos].token_type != TK_INTERSECT and tokens[pos].token_type != TK_EXCEPT and tokens[pos].token_type != TK_SEMI:
                     select.table_alias = tokens[pos].text
                     pos += 1
 
@@ -2046,15 +2062,14 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
 
             var j_tbl = String()
             var j_alias = String()
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                j_tbl = tokens[pos].text
-                pos += 1
+            if pos < len(tokens) and (tokens[pos].token_type == TK_ID or (tokens[pos].token_type == TK_STRING and tokens[pos].double_quoted)):
+                j_tbl = _parse_object_name(tokens, pos)
                 if pos < len(tokens) and tokens[pos].token_type == TK_AS:
                     pos += 1
-                    if pos < len(tokens) and tokens[pos].token_type == TK_ID:
+                    if pos < len(tokens) and (tokens[pos].token_type == TK_ID or tokens[pos].token_type == TK_STRING):
                         j_alias = tokens[pos].text
                         pos += 1
-                elif pos < len(tokens) and tokens[pos].token_type == TK_ID and tokens[pos].token_type != TK_ON and tokens[pos].token_type != TK_WHERE and tokens[pos].token_type != TK_JOIN and tokens[pos].token_type != TK_INNER and tokens[pos].token_type != TK_LEFT and tokens[pos].token_type != TK_CROSS:
+                elif pos < len(tokens) and (tokens[pos].token_type == TK_ID or (tokens[pos].token_type == TK_STRING and tokens[pos].double_quoted)) and tokens[pos].token_type != TK_ON and tokens[pos].token_type != TK_WHERE and tokens[pos].token_type != TK_JOIN and tokens[pos].token_type != TK_INNER and tokens[pos].token_type != TK_LEFT and tokens[pos].token_type != TK_CROSS:
                     j_alias = tokens[pos].text
                     pos += 1
 
@@ -2484,18 +2499,17 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
     # 8. PRAGMA
     if first_type == TK_PRAGMA:
         pos += 1
-        var p_name = String()
-        if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-            p_name = tokens[pos].text
-            pos += 1
+        var p_name = _parse_object_name(tokens, pos)  # `PRAGMA main.table_info(...)` -> table_info
         var p_arg = String()
         if pos < len(tokens) and tokens[pos].token_type == TK_LP:
             pos += 1
-            if pos < len(tokens) and (tokens[pos].token_type == TK_ID or tokens[pos].token_type == TK_STRING):
+            if pos < len(tokens) and (_is_name_token(tokens[pos]) or tokens[pos].token_type == TK_INTEGER):
                 p_arg = tokens[pos].text
                 pos += 1
             if pos < len(tokens) and tokens[pos].token_type == TK_RP:
                 pos += 1
+            else:
+                raise _syntax_error(tokens, pos)
         var p_val = String()
         var has_val = False
         if pos < len(tokens) and tokens[pos].token_type == TK_EQ:
@@ -2561,9 +2575,12 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
             res_stmt.alter_table_stmt.append(alt^)
             return res_stmt^
 
-    var res_stmt = ASTStatement(STMT_SELECT)
-    res_stmt.select_stmt.append(SelectStmt())
-    return res_stmt^
+    # VACUUM / ANALYZE / REINDEX: LeanSQL rewrites the file compactly and rebuilds every index
+    # on each commit, so these maintenance statements have nothing left to do.
+    if _is_word(tokens, 0, "VACUUM") or _is_word(tokens, 0, "ANALYZE") or _is_word(tokens, 0, "REINDEX"):
+        return ASTStatement(STMT_NOOP)
+
+    raise _syntax_error(tokens, 0)
 
 
 # Backward compatibility helper for Stage 6/7 tests

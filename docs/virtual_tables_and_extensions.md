@@ -73,9 +73,9 @@ int sqlite3_create_function(sqlite3 *pDb, const char *zFunctionName, int nArg, i
 int sqlite3_create_module(sqlite3 *pDb, const char *zName, const sqlite3_module *pModule, void *pClientData);
 ```
 
-### C. Python DB-API Interface (`leansqlean_driver.py`)
+### C. Python DB-API Interface (`leansql.py`)
 ```python
-import leansqlean_driver as sqlite3
+import leansql as sqlite3
 
 con = sqlite3.connect(":memory:")
 con.enable_load_extension(True)

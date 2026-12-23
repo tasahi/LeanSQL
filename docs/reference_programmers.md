@@ -30,7 +30,7 @@ The LeanSQL architecture faithfully implements the layered SQLite database engin
 +---------------------------------------------------------------------------------------------------+
 |                                LeanSQL: Pure-Mojo Engine Architecture                               |
 +---------------------------------------------------------------------------------------------------+
-|  Python DB-API (leansql_driver.py)  |  Interactive CLI (leansql.mojo)  |  C-ABI (include/leansql.h)  |
+|  Python DB-API (leansql.py)         |  Interactive CLI (leansql.mojo)  |  C-ABI (include/leansql.h)  |
 +---------------------------------------------------------------------------------------------------+
 |  SQL Parser & Lexer (parser.mojo)  |  Query Optimizer (optimizer)    |  VDBE VM (vdbe.mojo)       |
 +---------------------------------------------------------------------------------------------------+
@@ -120,9 +120,9 @@ int64_t sqlite3_last_insert_rowid(sqlite3 *db);
 ### B. Python C-Extension (`src/interop/py_export.mojo`)
 Compiled with:
 ```bash
-mojo build --emit shared-lib -I . src/interop/py_export.mojo -o leansql.so
+mojo build --emit shared-lib -I . src/interop/py_export.mojo -o _leansql.so
 ```
-Exports `PyInit_leansql` with `open`, `execute`, `fetch_all`, `commit`, `close`, `version`.
+Exports `PyInit__leansql` (module `_leansql`) with `open`, `execute` (bound parameters), `split`, `commit`, `rollback`, `in_transaction`, `total_changes`, `load_extension`, `close` and `version`. Applications use the DB-API driver `leansql.py` built on it (see [python_c_extension_export.md](python_c_extension_export.md)).
 
 ---
 

@@ -14,10 +14,10 @@ It provides complete compatibility with standard SQLite 3 semantics while integr
 - **Native AI Vector Embeddings**: In-engine SIMD vector operations (`vec_distance_cosine`, `vec_distance_l2`, `vec_dot_product`, `vec_dims`) for high-performance vector search and KNN queries.
 - **Full-Text Search (FTS) & BM25**: Tokenization, multi-term queries, BM25 relevance scoring, keyword highlighting, and snippet excerpt extraction.
 - **Standard SQL Compatibility**: DDL (`CREATE/DROP TABLE, INDEX, VIEW, TRIGGER, ALTER`), DML (`INSERT, UPDATE, DELETE`), multi-table JOINs, Recursive CTEs (`WITH RECURSIVE`), and Window Functions (`ROW_NUMBER, RANK, LEAD, LAG`).
-- **Python DB-API 2.0 Drop-In**: Connect and query directly from Python using `import leansql_driver as sqlite3`.
+- **Python DB-API 2.0 Drop-In**: Connect and query directly from Python using `import leansql as sqlite3` (behaviour tested side by side against the standard `sqlite3` module; works with SQLAlchemy).
 - **Composite & Binary Data Extensions**: Built-in pure Mojo implementations of **SQLite JSONB**, **MessagePack** (`sqlite-msgpack`), **Protocol Buffers** (`sqlite_protobuf`), and **SpatiaLite / OGC Geometry** (WKB 2D Points).
 - **Virtual Tables & Extension Interface**: Full support for `CREATE VIRTUAL TABLE ... USING`, user-defined custom scalar function registration (`conn.register_function`), and dynamic library loading (`conn.load_extension`).
-- **Exhaustive Test Coverage**: **27 Test Suites** with **391 / 391 passing assertions (100% Pass Rate)**.
+- **Test Coverage**: **33 Mojo test suites (507 assertions)**, with LeanSQL-written files verified by the reference SQLite library, plus Python DB-API tests that compare `leansql` with `sqlite3` (`bash tests/run_tests.sh`).
 
 ---
 
@@ -25,22 +25,23 @@ It provides complete compatibility with standard SQLite 3 semantics while integr
 
 ### A. Build the Native Python Extension
 
-Compile `leansql.so` using the Mojo compiler:
+`leansql.py` is the Python driver; it runs on the native module `_leansql.so`, which you build once with the Mojo compiler:
 
 ```bash
 # 1. Activate Mojo environment
-source conda/bin/activate moj
+source ~/conda/bin/activate mojo
 
-# 2. Build the shared library extension
-mojo build --emit shared-lib -I . src/interop/py_export.mojo -o leansql.so
+# 2. Build the native module (writes dist/_leansql.so; leansql.py finds it there or next to itself)
+bash scripts/build_package.sh --shared-lib
+# or directly: mojo build --emit shared-lib -I . src/interop/py_export.mojo -o _leansql.so
 ```
 
 ### B. Python Fast Usage Example
 
-Use `leansql_driver.py` as a drop-in replacement for standard `sqlite3`:
+Use `leansql` as a drop-in replacement for standard `sqlite3`:
 
 ```python
-import leansql_driver as sqlite3
+import leansql as sqlite3
 
 # 1. Connect to an in-memory or file database
 con = sqlite3.connect(":memory:")

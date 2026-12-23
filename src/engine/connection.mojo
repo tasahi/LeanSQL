@@ -25,7 +25,7 @@ from src.storage.btree_cell import (
     decode_table_leaf_cell_with_overflow,
     encode_table_leaf_cell_with_overflow,
 )
-from src.sql.tokenizer import tokenize_sql, Token, TK_EOF
+from src.sql.tokenizer import tokenize_sql, Token, TK_EOF, TK_VARIABLE, TK_INTEGER, TK_FLOAT, TK_STRING, TK_BLOB, TK_NULL
 from src.sql.parser import (
     parse_sql,
     ASTStatement,
@@ -104,6 +104,7 @@ from src.engine.schema import (
     TRIGGER_EVENT_DELETE,
 )
 from src.sql.compiler import eval_expr_row
+from src.ext.crypto import hex_encode
 from src.sql.ddl_text import (
     canonical_create_sql,
     replace_create_name,
@@ -208,11 +209,18 @@ struct Cursor(ImplicitlyCopyable, Copyable, Movable):
         self.rowcount = conn[].change_count
         self.lastrowid = conn[].last_rowid
 
-    def execute_params(mut self, sql: String, params: List[Value]) raises:
-        """ Prepares SQL with ? parameters and executes."""
+    def execute_params(mut self, sql: String, params: List[Value], names: List[String] = List[String]()) raises:
+        """ Executes SQL with bound parameters (values are bound as literal tokens, never re-quoted)."""
+        var res_rows = List[Row]()
+        var res_cols = List[String]()
         var conn = self._get_conn()
-        var bound_sql = conn[]._substitute_params(sql, params)
-        self.execute(bound_sql)
+        var tokens = bind_parameters(tokenize_sql(sql), params, names)
+        conn[]._execute_tokens(tokens, sql, res_rows, res_cols)
+        self._rows = res_rows^
+        self._idx = 0
+        self._col_names = res_cols^
+        self.rowcount = conn[].change_count
+        self.lastrowid = conn[].last_rowid
 
     def fetchone(mut self) -> Optional[Row]:
         """ Fetches the next row in the result set, or None if exhausted."""
@@ -1383,56 +1391,12 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 res.append(tbl^)
         return res^
 
-    def _substitute_params(self, sql: String, params: List[Value]) -> String:
-        """ Replaces `?` placeholders with SQL literals, skipping `?` inside string literals,
-        quoted identifiers and comments. Text is copied as UTF-8 byte ranges."""
-        var b = sql.as_bytes()
-        var n = len(b)
-        var res = String()
-        var seg = 0
-        var p_idx = 0
-        var i = 0
-        while i < n:
-            var c = b[i]
-            if c == 39 or c == 34 or c == 96:  # '...' "..." `...`
-                i += 1
-                while i < n:
-                    if b[i] == c:
-                        if i + 1 < n and b[i + 1] == c:
-                            i += 2
-                            continue
-                        break
-                    i += 1
-                i += 1
-                continue
-            if c == 91:  # [...]
-                while i < n and b[i] != 93:
-                    i += 1
-                i += 1
-                continue
-            if c == 45 and i + 1 < n and b[i + 1] == 45:
-                while i < n and b[i] != 10:
-                    i += 1
-                continue
-            if c == 47 and i + 1 < n and b[i + 1] == 42:
-                i += 2
-                while i + 1 < n and not (b[i] == 42 and b[i + 1] == 47):
-                    i += 1
-                i += 2
-                continue
-            if c == 63 and p_idx < len(params):  # '?'
-                res += String(StringSlice(unsafe_from_utf8=b[seg:i]))
-                res += _sql_literal(params[p_idx])
-                p_idx += 1
-                seg = i + 1
-            i += 1
-        if seg < n:
-            res += String(StringSlice(unsafe_from_utf8=b[seg:n]))
-        return res^
-
-    def execute_params(mut self, sql: String, params: List[Value]) raises -> Cursor:
-        var bound_sql = self._substitute_params(sql, params)
-        return self.execute(bound_sql)
+    def execute_params(mut self, sql: String, params: List[Value], names: List[String] = List[String]()) raises -> Cursor:
+        """ Executes `sql` with bound parameters (positional `?`/`?NNN`, or named `:x`/`@x`/`$x`
+        when `names` lists the parameter names in the order of `params`)."""
+        var cur = self.cursor()
+        cur.execute_params(sql, params, names)
+        return cur^
 
     def execute(mut self, sql: String) raises -> Cursor:
         """ Compiles and executes an SQL statement in pure Mojo."""
@@ -1569,10 +1533,17 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 self._execute_internal(trg_sql, d_rows, d_cols)
 
     def _execute_internal(mut self, sql: String, mut out_rows: List[Row], mut out_cols: List[String]) raises:
+        self._execute_tokens(tokenize_sql(sql), sql, out_rows, out_cols)
+
+    def _execute_tokens(mut self, tokens: List[Token], sql: String, mut out_rows: List[Row], mut out_cols: List[String]) raises:
+        """ Executes one tokenized statement; `sql` is its source text (kept for schema DDL)."""
         self._check_open()
-        var tokens = tokenize_sql(sql)
         var ast = parse_sql(tokens)
         var st = ast.stmt_type
+        if st == STMT_CREATE_TABLE or st == STMT_CREATE_INDEX or st == STMT_CREATE_VIEW or st == STMT_CREATE_TRIGGER:
+            for k in range(len(tokens)):
+                if tokens[k].token_type == TK_VARIABLE:
+                    raise Error("parameters are not allowed in schema definitions")
 
         var is_write = (
             st == STMT_CREATE_TABLE or st == STMT_CREATE_INDEX or st == STMT_DROP_INDEX
@@ -3204,4 +3175,85 @@ def _replace_qualified_ref(sql: String, tag: String, replacement: String) -> Str
             i += 1
     if seg < n:
         res += String(StringSlice(unsafe_from_utf8=b[seg:n]))
+    return res^
+
+
+def _literal_token(v: Value) -> Token:
+    """ A bound value as a literal token, carrying the exact value (no SQL quoting involved)."""
+    if v.type_tag == SQLITE_INTEGER:
+        return Token(TK_INTEGER, String(v.int_val))
+    if v.type_tag == SQLITE_FLOAT:
+        var f = v.float_val
+        if f != f:
+            return Token(TK_NULL, "NULL")  # NaN binds as NULL in SQLite
+        if f > 1.7976931348623157e308:
+            return Token(TK_FLOAT, "1e999")
+        if f < -1.7976931348623157e308:
+            return Token(TK_FLOAT, "-1e999")
+        return Token(TK_FLOAT, String(f))
+    if v.type_tag == SQLITE_TEXT:
+        return Token(TK_STRING, v.text_val)
+    if v.type_tag == SQLITE_BLOB:
+        return Token(TK_BLOB, hex_encode(v.blob_val))
+    return Token(TK_NULL, "NULL")
+
+
+def bind_parameters(tokens: List[Token], params: List[Value], names: List[String]) raises -> List[Token]:
+    """ Replaces parameter tokens with literal tokens holding the bound values.
+
+    Positional: `?` takes the next index after the largest seen so far, `?NNN` an explicit one.
+    Named (`:x`, `@x`, `$x`): looked up in `names` when given (mapping binding); otherwise each
+    distinct name gets the next positional index, as SQLite numbers them."""
+    var res = List[Token](capacity=len(tokens))
+    var max_idx = 0
+    var seen_names = List[String]()
+    var seen_idx = List[Int]()
+    for k in range(len(tokens)):
+        if tokens[k].token_type != TK_VARIABLE:
+            res.append(tokens[k].copy())
+            continue
+        var text = tokens[k].text
+        var tb = text.as_bytes()
+        if tb[0] == 63 and len(tb) == 1:  # ?
+            max_idx += 1
+            if len(names) > 0:
+                raise Error("Binding " + String(max_idx) + " has no name, but you supplied a dictionary (which has only names).")
+            if max_idx > len(params):
+                raise Error("Incorrect number of bindings supplied. The current statement uses at least " + String(max_idx) + ", and there are " + String(len(params)) + " supplied.")
+            res.append(_literal_token(params[max_idx - 1]))
+        elif tb[0] == 63:  # ?NNN
+            var idx = Int(atol(String(StringSlice(unsafe_from_utf8=tb[1:len(tb)]))))
+            if idx < 1:
+                raise Error("variable number must be between ?1 and ?32766")
+            if idx > max_idx:
+                max_idx = idx
+            if idx > len(params):
+                raise Error("Incorrect number of bindings supplied. The current statement uses at least " + String(idx) + ", and there are " + String(len(params)) + " supplied.")
+            res.append(_literal_token(params[idx - 1]))
+        else:
+            var name = String(StringSlice(unsafe_from_utf8=tb[1:len(tb)]))
+            if len(names) > 0:
+                var found = -1
+                for n in range(len(names)):
+                    if names[n] == name:
+                        found = n
+                        break
+                if found < 0:
+                    raise Error("You did not supply a value for binding parameter " + text + ".")
+                res.append(_literal_token(params[found]))
+            else:
+                var idx = -1
+                for n in range(len(seen_names)):
+                    if seen_names[n] == name:
+                        idx = seen_idx[n]
+                if idx < 0:
+                    max_idx += 1
+                    idx = max_idx
+                    seen_names.append(name)
+                    seen_idx.append(idx)
+                if idx > len(params):
+                    raise Error("Incorrect number of bindings supplied. The current statement uses at least " + String(idx) + ", and there are " + String(len(params)) + " supplied.")
+                res.append(_literal_token(params[idx - 1]))
+    if len(names) == 0 and len(params) != max_idx:
+        raise Error("Incorrect number of bindings supplied. The current statement uses " + String(max_idx) + ", and there are " + String(len(params)) + " supplied.")
     return res^

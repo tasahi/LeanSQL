@@ -1,132 +1,110 @@
 ---
-type: integration-guide
-title: "Native Python C-Extension Module Export (leansql.so)"
-description: "Implementation and build instructions for exporting LeanSQL as a native C-extension shared library using Mojo's PythonModuleBuilder and PyInit entrypoints."
+type: guide
+title: "Python Driver & Native Extension Module (leansql.py / _leansql.so)"
+description: "How the LeanSQL Python layer is built and used: the native CPython module _leansql.so exported from Mojo, and the sqlite3-compatible DB-API 2.0 driver leansql.py on top of it."
 tags:
   - mojo
   - python
-  - c-extension
-  - interop
-  - leansql
-  - shared-lib
-version: "1.0"
-last_updated: "2026-09-16"
+  - dbapi
+  - extension
+version: "2.0"
+last_updated: "2026-12-23"
 status: active
 ---
 
-# Native Python C-Extension Module Export (`leansql.so`)
+# Python Driver & Native Extension Module
 
-LeanSQL can be built directly into a standard Python native C-extension shared library (`leansql.so`) using Mojo's `PythonModuleBuilder` and exported `PyInit_leansql` ABI entrypoint.
+LeanSQL's Python support has two layers:
 
----
+| Layer | File | Role |
+| :--- | :--- | :--- |
+| Native module | `src/interop/py_export.mojo` → `_leansql.so` | CPython extension exported from Mojo with `PythonModuleBuilder` (`PyInit__leansql`). It is a thin binding to the engine. |
+| DB-API 2.0 driver | `leansql.py` | Drop-in replacement for the standard `sqlite3` module, built on `_leansql`. This is what applications import. |
 
-## 1. Mojo Export Source ([`src/interop/py_export.mojo`](../src/interop/py_export.mojo))
-
-```mojo
-from std.python import PythonObject
-from std.python.bindings import PythonModuleBuilder
-from src.engine.connection import connect
-from src.engine.row import Value, Row
-
-
-def leansql_version() raises -> PythonObject:
-    """ Returns the version of LeanSQL."""
-    return PythonObject("LeanSQL 0.1.0 (Mojo + SQLite Engine)")
-
-
-def leansql_count(path_obj: PythonObject, table_obj: PythonObject) raises -> PythonObject:
-    """ Executes SELECT COUNT(*) from the given table and returns integer count."""
-    var db_path = String(path_obj)
-    var table_name = String(table_obj)
-    var query = "SELECT COUNT(*) FROM " + table_name
-
-    var con = connect(db_path)
-    var cur = con.cursor()
-    cur.execute(query)
-
-    var row = cur.fetchone()
-    var count: Int = 0
-    if row:
-        count = Int(row.value().get_int(0))
-
-    con.close()
-    return PythonObject(count)
-
-
-def leansql_query(path_obj: PythonObject, sql_obj: PythonObject) raises -> PythonObject:
-    """ Connects to SQLite database at `path_obj`, executes `sql_obj`, and returns formatted lines."""
-    var path_str = String(path_obj)
-    var sql_str = String(sql_obj)
-
-    var con = connect(path_str)
-    var cur = con.cursor()
-    cur.execute(sql_str)
-
-    var rows = cur.fetchall()
-    var output_str = String()
-
-    for r_idx in range(len(rows)):
-        var row = rows[r_idx]
-        var line = String()
-        var num_cols = len(row)
-
-        for c_idx in range(num_cols):
-            if c_idx > 0:
-                line += ","
-            if row.is_null(c_idx):
-                line += "NULL"
-            else:
-                line += row.get_string(c_idx)
-
-        output_str += line + "\n"
-
-    con.close()
-    return PythonObject(output_str)
-
-
-@export
-def PyInit_leansql() abi("C") -> PythonObject:
-    """ Initializes the native Python C-extension module 'leansql'."""
-    try:
-        var mb = PythonModuleBuilder("leansql")
-        mb.def_function[leansql_version]("version", "Returns LeanSQL version string")
-        mb.def_function[leansql_count]("execute_count", "Returns integer row count for a table")
-        mb.def_function[leansql_query]("execute_query", "Executes SQL query and returns formatted rows as string")
-        return mb.finalize()
-    except:
-        return PythonObject()
-```
+`leansql.py` never falls back to the system SQLite library. If `_leansql.so` cannot be found,
+`import leansql` raises `ImportError` with the build command. (`leansqlean_driver.py` is a
+deprecated alias of `leansql`.)
 
 ---
 
-## 2. Compilation into `.so`
-
-To compile the shared object library:
+## 1. Build
 
 ```bash
-source conda/bin/activate moj
-mojo build --emit shared-lib -I . -Xlinker -Lconda/envs/moj/lib -Xlinker -lsqlite3 src/interop/py_export.mojo -o leansql.so
+source ~/conda/bin/activate mojo
+bash scripts/build_package.sh --shared-lib          # writes dist/_leansql.so
+# or, next to leansql.py:
+mojo build --emit shared-lib -I . src/interop/py_export.mojo -o _leansql.so
 ```
+
+`leansql.py` loads `_leansql` from the import path, from its own directory, or from `dist/`.
 
 ---
 
-## 3. Direct Python Usage Example
-
-You can import and use `leansql` directly in any Python 3 script or REPL:
+## 2. Use (as `sqlite3`)
 
 ```python
-import leansql
+import leansql as sqlite3
 
-# 1. Check version
-print(leansql.version())
-# Output: LeanSQL 0.1.0 (Mojo + SQLite Engine)
-
-# 2. Execute COUNT query directly from Python
-count = leansql.execute_count("./data/example.db", "rag_chunks")
-print(f"Total chunks: {count}")
-# Output: Total chunks: 1638
-
-# 3. Execute arbitrary SQL query returning formatted data
-result = leansql.execute_query("./data/example.db", "SELECT id, title FROM navigation_items LIMIT 3")
-print(result)
+con = sqlite3.connect("app.db")
+con.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT UNIQUE, avatar BLOB)")
+with con:                                   # commits, or rolls back on exception
+    con.execute("INSERT INTO users (name, avatar) VALUES (?, ?)", ("Ñandú", b"\x89PNG"))
+    con.execute("INSERT INTO users (name) VALUES (:name)", {"name": "Bob"})
+con.row_factory = sqlite3.Row
+for row in con.execute("SELECT id, name FROM users ORDER BY id"):
+    print(row["id"], row["name"])
+con.close()
 ```
+
+SQLAlchemy uses its standard SQLite dialect with `module=leansql`:
+
+```python
+from sqlalchemy import create_engine
+import leansql
+engine = create_engine("sqlite:///app.db", module=leansql)
+```
+
+### Behaviour (same as `sqlite3`)
+
+- **Parameters**: `qmark` (`?`, `?NNN`) and named (`:x`, `@x`, `$x`, bound from a dict). Values are bound by the engine as literal tokens, never spliced into SQL text, so `?` inside string literals, quotes and non-ASCII text are safe. Supported types are `None`, `int` (64-bit), `float`, `str` and `bytes`/`bytearray`/`memoryview`, plus registered adapters (`date`/`datetime` by default). A wrong number of bindings raises `ProgrammingError`.
+- **Transactions** (legacy `isolation_level` control): an implicit `BEGIN` comes before `INSERT/UPDATE/DELETE/REPLACE`. `commit()`/`rollback()` end the transaction, and `with con:` commits or rolls back without closing. `isolation_level = None` means autocommit, and `close()` discards uncommitted work.
+- **Cursor**: `rowcount` holds the number of changed rows for DML and `-1` otherwise (`executemany` sums them). `lastrowid` is updated by INSERT/REPLACE. `description` gives 7-tuples (also for empty results). Also supported: `fetchone/fetchmany/fetchall`, iteration and `arraysize`.
+- **Statements**: `execute()` runs exactly one statement, and passing more raises `ProgrammingError`. `executescript()` runs many: it commits first and keeps `CREATE TRIGGER ... END;` bodies whole.
+- **Errors**: the standard hierarchy. Constraint violations raise `IntegrityError`, SQL errors raise `OperationalError`, and API misuse raises `ProgrammingError`. Each exception carries `sqlite_errorcode` / `sqlite_errorname`.
+- **Rows**: `sqlite3.Row`-compatible `leansql.Row` (index and case-insensitive name access, `keys()`), and `PARSE_COLNAMES` converters.
+
+`sqlite_version_info` is `(3, 30, 0)`: the SQL dialect level the engine implements. It is kept
+below 3.31/3.35 so that clients do not use `PRAGMA table_xinfo` or `RETURNING`, which LeanSQL
+does not support yet.
+
+### Not supported
+
+- Python callables as SQL functions, aggregates or collations. `create_function` is accepted (SQLAlchemy calls it on connect) but the function cannot be called from SQL.
+- `detect_types=PARSE_DECLTYPES`, `mode=ro` URIs, `backup()`, `blobopen()` and `iterdump()`.
+- Concurrency: a connection must be used from the thread that created it (`check_same_thread`).
+
+---
+
+## 3. Native module API (`_leansql`)
+
+| Function | Returns |
+| :--- | :--- |
+| `open(path)` | connection handle (int) |
+| `execute(handle, sql, params, names)` | `(column_names, rows, changes, lastrowid, in_transaction)` |
+| `split(sql)` | list of statement strings |
+| `commit(handle)`, `rollback(handle)`, `close(handle)` | `None` |
+| `in_transaction(handle)`, `total_changes(handle)` | bool / int |
+| `load_extension(handle, path, entrypoint)`, `version()` | `None` / str |
+
+`params` is a list of `(type_tag, value)` pairs: 1 int, 2 float, 3 str, 4 bytes as a hex
+string, 5 `None`. `names` lists parameter names for dict binding and is empty for positional
+binding. `leansql.py` builds both.
+
+---
+
+## 4. Tests
+
+`bash tests/run_tests.sh` builds `_leansql.so` and runs, after the Mojo suites:
+
+- `tests/interop/test_suite_34_python_dbapi.py`: runs the same scenarios through `sqlite3` and `leansql` and requires identical results. It also checks that no system `libsqlite3` is loaded, runs SQLAlchemy ORM CRUD, and verifies the written files with SQLite's `integrity_check`.
+- `test_leansql_python_driver.py`, `test_phase4_dbapi_sqlalchemy.py`, `test_python_interop.py`.

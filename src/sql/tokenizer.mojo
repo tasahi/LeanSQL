@@ -111,6 +111,7 @@ comptime TK_ARROW_TEXT = 227
 comptime TK_VIRTUAL = 228
 comptime TK_USING = 229
 comptime TK_BLOB = 230
+comptime TK_VARIABLE = 231  # bound parameter: ?, ?NNN, :name, @name, $name
 comptime TK_EOF = 199
 
 
@@ -119,21 +120,29 @@ struct Token(ImplicitlyCopyable, Copyable, Movable):
     var token_type: Int
     var text: String
     var double_quoted: Bool  # "..." token: an identifier if such a column exists, else a string
+    var start: Int  # byte offsets of the token in the source SQL (-1 when synthesized)
+    var end: Int
 
     def __init__(out self, token_type: Int, text: String, double_quoted: Bool = False):
         self.token_type = token_type
         self.text = text
         self.double_quoted = double_quoted
+        self.start = -1
+        self.end = -1
 
     def __init__(out self, *, copy: Self):
         self.token_type = copy.token_type
         self.text = copy.text
         self.double_quoted = copy.double_quoted
+        self.start = copy.start
+        self.end = copy.end
 
     def __init__(out self, *, deinit move: Self):
         self.token_type = move.token_type
         self.text = move.text^
         self.double_quoted = move.double_quoted
+        self.start = move.start
+        self.end = move.end
 
 
 def is_digit(c: UInt8) -> Bool:
@@ -159,8 +168,16 @@ def tokenize_sql(sql: String) raises -> List[Token]:
     var bytes = sql.as_bytes()
     var n = len(bytes)
     var i = 0
+    var n_done = 0  # tokens whose source span has been recorded
+    var iter_start = 0
 
     while i < n:
+        # Record the source span of the token produced by the previous iteration, if any.
+        if len(tokens) > n_done:
+            tokens[len(tokens) - 1].start = iter_start
+            tokens[len(tokens) - 1].end = i
+            n_done = len(tokens)
+        iter_start = i
         var c = bytes[i]
 
         # 1. Skip whitespace and comments
@@ -338,6 +355,22 @@ def tokenize_sql(sql: String) raises -> List[Token]:
             tokens.append(Token(TK_BLOB, hex_str))
             continue
 
+        # 5c. Bound parameters: ?, ?NNN, :name, @name, $name
+        if c == 63:  # '?'
+            var v_start = i
+            i += 1
+            while i < n and is_digit(bytes[i]):
+                i += 1
+            tokens.append(Token(TK_VARIABLE, _slice_str(bytes, v_start, i)))
+            continue
+        if (c == 58 or c == 64 or c == 36) and i + 1 < n and (is_alpha(bytes[i + 1]) or is_digit(bytes[i + 1])):
+            var v_start = i
+            i += 1
+            while i < n and (is_alpha(bytes[i]) or is_digit(bytes[i]) or bytes[i] == 36):
+                i += 1
+            tokens.append(Token(TK_VARIABLE, _slice_str(bytes, v_start, i)))
+            continue
+
         # 6. Keywords & Identifiers
         if is_alpha(c):
             var word_start = i
@@ -505,5 +538,47 @@ def tokenize_sql(sql: String) raises -> List[Token]:
 
         i += 1
 
-    tokens.append(Token(TK_EOF, ""))
+    if len(tokens) > n_done:
+        tokens[len(tokens) - 1].start = iter_start
+        tokens[len(tokens) - 1].end = i if i < n else n
+    var eof = Token(TK_EOF, "")
+    eof.start = n
+    eof.end = n
+    tokens.append(eof^)
     return tokens^
+
+
+def split_sql_statements(sql: String) raises -> List[String]:
+    """ Splits SQL text into individual statements at top-level semicolons.
+
+    Inside `CREATE TRIGGER ... BEGIN ... END` the body's own semicolons do not end the
+    statement; the trigger ends at the `;` that follows its final `END` (as in sqlite3_complete)."""
+    var tokens = tokenize_sql(sql)
+    var bytes = sql.as_bytes()
+    var res = List[String]()
+    var i = 0
+    while i < len(tokens) and tokens[i].token_type != TK_EOF:
+        if tokens[i].token_type == TK_SEMI:
+            i += 1
+            continue
+        var first = i
+        var is_trigger = False
+        if tokens[i].token_type == TK_CREATE:
+            var k = i + 1
+            if k < len(tokens) and (nocase_compare(tokens[k].text, "TEMP") == 0 or nocase_compare(tokens[k].text, "TEMPORARY") == 0):
+                k += 1
+            is_trigger = k < len(tokens) and tokens[k].token_type == TK_TRIGGER
+        var last = i
+        while i < len(tokens) and tokens[i].token_type != TK_EOF:
+            if tokens[i].token_type == TK_SEMI:
+                if not is_trigger or (i > first and tokens[i - 1].token_type == TK_END):
+                    break
+            last = i
+            i += 1
+        var a = tokens[first].start
+        var b = tokens[last].end
+        if a >= 0 and b > a:
+            res.append(String(StringSlice(unsafe_from_utf8=bytes[a:b])))
+        if i < len(tokens) and tokens[i].token_type == TK_SEMI:
+            i += 1
+    return res^
