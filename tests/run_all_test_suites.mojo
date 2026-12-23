@@ -28,6 +28,7 @@ from tests.engine.test_suite_27_virtual_table_and_extensions import run_virtual_
 from tests.core.test_suite_28_blob import run_blob_tests
 from tests.storage.test_suite_29_multipage_overflow import run_multipage_overflow_tests
 from tests.vfs.test_suite_30_concurrency_wal import run_concurrency_wal_tests
+from tests.interop.test_suite_31_c_abi_bind import run_c_abi_bind_tests
 
 
 def main() raises:
@@ -66,6 +67,7 @@ def main() raises:
     run_blob_tests(h)
     run_multipage_overflow_tests(h)
     run_concurrency_wal_tests(h)
+    run_c_abi_bind_tests(h)
 
     print("\n=======================================================================")
     print("                    FINAL EXTENDED TEST SUITE RESULTS                  ")

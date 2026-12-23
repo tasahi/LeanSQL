@@ -5,6 +5,14 @@ Provides standard Python sqlite3 compatibility over compiled native leansql.so.
 import os
 import leansql
 
+apilevel = "2.0"
+threadsafety = 1
+paramstyle = "qmark"
+version = "2.6.0"
+version_info = (2, 6, 0)
+sqlite_version_info = (3, 45, 0)
+Binary = bytes
+
 
 class Error(Exception):
     """Base exception for LeanSQL errors."""
@@ -26,6 +34,8 @@ class Cursor:
         self._row_idx = 0
         self.description = None
         self.rowcount = -1
+        self.lastrowid = None
+        self.arraysize = 1
 
     def execute(self, sql: str, parameters=None) -> "Cursor":
         if parameters:
@@ -33,7 +43,8 @@ class Cursor:
                 if isinstance(p, (bytes, bytearray)):
                     sql = sql.replace("?", f"X'{bytes(p).hex()}'", 1)
                 elif isinstance(p, str):
-                    sql = sql.replace("?", f"'{p}'", 1)
+                    escaped = p.replace("'", "''")
+                    sql = sql.replace("?", f"'{escaped}'", 1)
                 elif p is None:
                     sql = sql.replace("?", "NULL", 1)
                 else:
@@ -47,7 +58,12 @@ class Cursor:
         ):
             try:
                 target = getattr(self.connection, "_handle", self.connection.database)
-                self._rows = leansql.fetch_all(target, sql)
+                if hasattr(leansql, "fetch_all_with_meta"):
+                    col_names, self._rows = leansql.fetch_all_with_meta(target, sql)
+                    self.description = [(c, None, None, None, None, None, None) for c in col_names]
+                else:
+                    self._rows = leansql.fetch_all(target, sql)
+                    self.description = None
                 self._row_idx = 0
                 self.rowcount = len(self._rows)
             except Exception as e:

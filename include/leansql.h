@@ -70,6 +70,11 @@ const char *sqlite3_column_text(sqlite3_stmt *pStmt, int iCol);
 const void *sqlite3_column_blob(sqlite3_stmt *pStmt, int iCol);
 int sqlite3_column_bytes(sqlite3_stmt *pStmt, int iCol);
 int sqlite3_bind_blob(sqlite3_stmt *pStmt, int iCol, const void *zData, int nData, void(*xDel)(void*));
+int sqlite3_bind_null(sqlite3_stmt *pStmt, int iCol);
+int sqlite3_bind_int64(sqlite3_stmt *pStmt, int iCol, int64_t val);
+int sqlite3_bind_double(sqlite3_stmt *pStmt, int iCol, double val);
+int sqlite3_bind_text(sqlite3_stmt *pStmt, int iCol, const char *zData, int nData, void(*xDel)(void*));
+int sqlite3_clear_bindings(sqlite3_stmt *pStmt);
 
 /* Error Handling & Diagnostics */
 const char *sqlite3_errmsg(sqlite3 *pDb);

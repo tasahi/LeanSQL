@@ -96,3 +96,16 @@ LeanSQL supports multiple concurrent connections to the same `.db` file with aut
 
 - **Automatic Cache Coherence**: Connections track `file_change_counter` in the database header and automatically reload when another connection commits changes.
 - **WAL Mode**: Enable Write-Ahead Logging with `PRAGMA journal_mode=WAL;` (creates `-wal` and `-shm` files) and checkpoint with `PRAGMA wal_checkpoint;`.
+
+---
+
+## 6. Python DB-API 2.0 & SQLAlchemy Usage
+
+`leansql.py` provides full DB-API 2.0 compatibility (`apilevel = "2.0"`, `paramstyle = "qmark"`, `cursor.description`, native `sqlite3_bind_*` parameter binding) and can be passed directly to SQLAlchemy's `sqlite` dialect:
+
+```python
+from sqlalchemy import create_engine
+import leansql
+
+engine = create_engine("sqlite:///app.db", module=leansql)
+```

@@ -786,7 +786,16 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                     var p = params[p_idx]
                     p_idx += 1
                     if p.type_tag == SQLITE_TEXT:
-                        res += "'" + p.text_val + "'"
+                        var escaped = String()
+                        var tb = p.text_val.as_bytes()
+                        for ti in range(len(tb)):
+                            if tb[ti] == 39:  # '\''
+                                escaped += "''"
+                            else:
+                                escaped += chr(Int(tb[ti]))
+                        res += "'" + escaped + "'"
+                    elif p.type_tag == SQLITE_BLOB:
+                        res += p.repr_string()
                     elif p.type_tag == SQLITE_INTEGER:
                         res += String(p.int_val)
                     elif p.type_tag == SQLITE_FLOAT:

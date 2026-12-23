@@ -7,5 +7,7 @@ test_runner
 __pycache__/
 *.db
 *.db-journal
+*.db-shm
+*.db-wal
 
 data/

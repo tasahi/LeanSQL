@@ -105,6 +105,56 @@ def leansql_fetch_all(target_obj: PythonObject, sql_obj: PythonObject) raises ->
     return py_list
 
 
+def leansql_fetch_all_with_meta(target_obj: PythonObject, sql_obj: PythonObject) raises -> PythonObject:
+    """ Executes query and returns (col_names, rows) tuple for DB-API cursor.description."""
+    var sql_str = String(sql_obj)
+    var addr = parse_handle_address(target_obj)
+
+    var rows = List[Row]()
+    var col_names = List[String]()
+    if addr != 0:
+        var p = Pointer[Connection, MutAnyOrigin](unsafe_from_address=addr)
+        var cur = p[].cursor()
+        cur.execute(sql_str)
+        col_names = cur.column_names()
+        rows = cur.fetchall()
+    else:
+        var path_str = String(target_obj)
+        var con = connect(path_str)
+        var cur = con.cursor()
+        cur.execute(sql_str)
+        col_names = cur.column_names()
+        rows = cur.fetchall()
+        con.close()
+
+    var py_cols = Python.evaluate("[]")
+    for c_idx in range(len(col_names)):
+        py_cols.append(PythonObject(col_names[c_idx]))
+
+    var py_list = Python.evaluate("[]")
+    for r_idx in range(len(rows)):
+        var row = rows[r_idx]
+        var py_row = Python.evaluate("[]")
+        for c_idx in range(len(row)):
+            if row.is_null(c_idx):
+                py_row.append(Python.evaluate("None"))
+            elif row.values[c_idx].type_tag == 1:
+                py_row.append(PythonObject(row.values[c_idx].to_int()))
+            elif row.values[c_idx].type_tag == 2:
+                py_row.append(PythonObject(row.values[c_idx].to_float()))
+            elif row.values[c_idx].type_tag == 4:
+                var hex_s = hex_encode(row.values[c_idx].blob_val)
+                py_row.append(Python.evaluate("bytes.fromhex")(hex_s))
+            else:
+                py_row.append(PythonObject(row.values[c_idx].to_string()))
+        py_list.append(Python.evaluate("tuple")(py_row))
+
+    var out = Python.evaluate("[]")
+    out.append(py_cols)
+    out.append(py_list)
+    return Python.evaluate("tuple")(out)
+
+
 def leansql_commit(target_obj: PythonObject) raises -> PythonObject:
     """ Commits active transaction."""
     var addr = parse_handle_address(target_obj)
@@ -148,6 +198,7 @@ def PyInit_leansql() abi("C") -> PythonObject:
         mb.def_function[leansql_open]("open", "Opens a connection and returns handle")
         mb.def_function[leansql_execute]("execute", "Executes SQL DDL/DML statement")
         mb.def_function[leansql_fetch_all]("fetch_all", "Executes SQL query and returns Python list of tuples")
+        mb.def_function[leansql_fetch_all_with_meta]("fetch_all_with_meta", "Executes SQL query and returns (col_names, rows)")
         mb.def_function[leansql_commit]("commit", "Commits active transaction")
         mb.def_function[leansql_load_extension]("load_extension", "Loads external shared library extension")
         mb.def_function[leansql_close]("close", "Closes connection handle")

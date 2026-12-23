@@ -246,10 +246,15 @@ def tokenize_sql(sql: String) raises -> List[Token]:
             var quote_char = c
             var s = String()
             i += 1
-            while i < n and bytes[i] != quote_char:
+            while i < n:
+                if bytes[i] == quote_char:
+                    if i + 1 < n and bytes[i + 1] == quote_char:
+                        s += chr(Int(quote_char))
+                        i += 2
+                        continue
+                    i += 1
+                    break
                 s += chr(Int(bytes[i]))
-                i += 1
-            if i < n and bytes[i] == quote_char:
                 i += 1
             tokens.append(Token(TK_STRING, s))
             continue

@@ -133,7 +133,7 @@ The following represents edge cases, optional concurrency modes, and advanced pl
   - Implement `PRAGMA journal_mode=WAL` (`-wal` frame log and `-shm` index) for concurrent readers alongside an active writer.
 - **Verification**: Concurrent multi-thread / multi-process read+write stress test without stale reads or lost updates.
 
-### Phase 4: Full Python DB-API 2.0 & SQLAlchemy Compatibility
+### Phase 4: Full Python DB-API 2.0 & SQLAlchemy Compatibility (**Completed** — see [phase_4_walkthrough.md](file:///home/tasahi/Mojo/Lean_proy/LeanSQL/docs/stages/phase_4_walkthrough.md))
 - **Targets**: `src/interop/c_api.mojo`, `src/interop/py_export.mojo`, `leansql.py`, `leansqlean_driver.py`
 - **Deliverables**:
   - Replace string-interpolated `?` substitution with native `sqlite3_bind_*` parameter binding.
@@ -153,5 +153,5 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 ## 4. Verification & Quality Metrics
 
 - **Pure-Mojo Ratio**: **100% Pure Mojo** (Zero C dependencies or runtime fallbacks).
-- **Master Test Runner**: **30 Test Suites** spanning **444 / 444 Test Assertions Passing (100% Success)**.
+- **Master Test Runner**: **31 Test Suites** spanning **459 / 459 Test Assertions Passing (100% Success)**.
 - **Supported Platforms**: Native Linux (`x86_64`, `aarch64`), Windows WSL, and Python DB-API bindings.

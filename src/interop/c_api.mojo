@@ -21,7 +21,7 @@ struct CStatementContext(Copyable, Movable):
     var cur_row_idx: Int
     var is_done: Bool
     var last_err: String
-    var bound_blobs: List[List[UInt8]]
+    var bound_params: List[Value]
 
     def __init__(out self, sql: String):
         self.sql = sql
@@ -30,7 +30,7 @@ struct CStatementContext(Copyable, Movable):
         self.cur_row_idx = -1
         self.is_done = False
         self.last_err = ""
-        self.bound_blobs = List[List[UInt8]]()
+        self.bound_params = List[Value]()
 
     def __init__(out self, *, deinit move: Self):
         self.sql = move.sql^
@@ -39,7 +39,7 @@ struct CStatementContext(Copyable, Movable):
         self.cur_row_idx = move.cur_row_idx
         self.is_done = move.is_done
         self.last_err = move.last_err^
-        self.bound_blobs = move.bound_blobs^
+        self.bound_params = move.bound_params^
 
     def __init__(out self, *, copy: Self):
         self.sql = copy.sql
@@ -48,7 +48,7 @@ struct CStatementContext(Copyable, Movable):
         self.cur_row_idx = copy.cur_row_idx
         self.is_done = copy.is_done
         self.last_err = copy.last_err
-        self.bound_blobs = copy.bound_blobs.copy()
+        self.bound_params = copy.bound_params.copy()
 
     def step(mut self) -> Int:
         if self.is_done:
@@ -122,10 +122,57 @@ struct CStatementContext(Copyable, Movable):
         """ Binds a binary BLOB parameter at 1-based `param_idx`."""
         if param_idx < 1:
             return SQLITE_RANGE
-        while len(self.bound_blobs) < param_idx:
-            self.bound_blobs.append(List[UInt8]())
-        self.bound_blobs[param_idx - 1] = data.copy()
+        while len(self.bound_params) < param_idx:
+            self.bound_params.append(Value.of_null())
+        self.bound_params[param_idx - 1] = Value.of_blob(data)
         return SQLITE_OK
+
+    def bind_null(mut self, param_idx: Int) -> Int:
+        """ Binds NULL at 1-based `param_idx`."""
+        if param_idx < 1:
+            return SQLITE_RANGE
+        while len(self.bound_params) < param_idx:
+            self.bound_params.append(Value.of_null())
+        self.bound_params[param_idx - 1] = Value.of_null()
+        return SQLITE_OK
+
+    def bind_int64(mut self, param_idx: Int, val: Int64) -> Int:
+        """ Binds a 64-bit integer at 1-based `param_idx`."""
+        if param_idx < 1:
+            return SQLITE_RANGE
+        while len(self.bound_params) < param_idx:
+            self.bound_params.append(Value.of_null())
+        self.bound_params[param_idx - 1] = Value.of_int(val)
+        return SQLITE_OK
+
+    def bind_double(mut self, param_idx: Int, val: Float64) -> Int:
+        """ Binds a 64-bit float at 1-based `param_idx`."""
+        if param_idx < 1:
+            return SQLITE_RANGE
+        while len(self.bound_params) < param_idx:
+            self.bound_params.append(Value.of_null())
+        self.bound_params[param_idx - 1] = Value.of_float(val)
+        return SQLITE_OK
+
+    def bind_text(mut self, param_idx: Int, val: String) -> Int:
+        """ Binds a UTF-8 text string at 1-based `param_idx`."""
+        if param_idx < 1:
+            return SQLITE_RANGE
+        while len(self.bound_params) < param_idx:
+            self.bound_params.append(Value.of_null())
+        self.bound_params[param_idx - 1] = Value.of_text(val)
+        return SQLITE_OK
+
+    def clear_bindings(mut self) -> Int:
+        """ Clears all bound parameters on this statement."""
+        self.bound_params = List[Value]()
+        return SQLITE_OK
+
+    def column_name(self, col: Int) -> String:
+        """ Returns the column name at 0-based `col`."""
+        if col >= 0 and col < len(self.col_names):
+            return self.col_names[col]
+        return ""
 
 
 struct CDatabaseContext(Copyable, Movable):
@@ -157,6 +204,17 @@ struct CDatabaseContext(Copyable, Movable):
             for c in range(len(stmt.rows[0].col_names)):
                 stmt.col_names.append(stmt.rows[0].col_names[c])
         return stmt^
+
+    def execute_bound(mut self, mut stmt: CStatementContext) raises -> Int:
+        """ Executes `stmt` using its `bound_params` and populates `rows` and `col_names`."""
+        var cur = self.con.execute_params(stmt.sql, stmt.bound_params)
+        stmt.rows = cur.fetchall()
+        stmt.col_names = List[String]()
+        if len(stmt.rows) > 0:
+            for c in range(len(stmt.rows[0].col_names)):
+                stmt.col_names.append(stmt.rows[0].col_names[c])
+        stmt.reset()
+        return SQLITE_OK
 
     def changes(self) -> Int:
         return self.con.changes()
@@ -214,3 +272,28 @@ def sqlite3_column_bytes(stmt: CStatementContext, col: Int) -> Int:
 def sqlite3_bind_blob(mut stmt: CStatementContext, param_idx: Int, data: List[UInt8]) -> Int:
     """ Binds a binary BLOB parameter to `stmt` at 1-based `param_idx`."""
     return stmt.bind_blob(param_idx, data)
+
+
+def sqlite3_bind_null(mut stmt: CStatementContext, param_idx: Int) -> Int:
+    """ Binds NULL to `stmt` at 1-based `param_idx`."""
+    return stmt.bind_null(param_idx)
+
+
+def sqlite3_bind_int64(mut stmt: CStatementContext, param_idx: Int, val: Int64) -> Int:
+    """ Binds an Int64 to `stmt` at 1-based `param_idx`."""
+    return stmt.bind_int64(param_idx, val)
+
+
+def sqlite3_bind_double(mut stmt: CStatementContext, param_idx: Int, val: Float64) -> Int:
+    """ Binds a Float64 to `stmt` at 1-based `param_idx`."""
+    return stmt.bind_double(param_idx, val)
+
+
+def sqlite3_bind_text(mut stmt: CStatementContext, param_idx: Int, val: String) -> Int:
+    """ Binds a String to `stmt` at 1-based `param_idx`."""
+    return stmt.bind_text(param_idx, val)
+
+
+def sqlite3_column_name(stmt: CStatementContext, col: Int) -> String:
+    """ Returns the column name at 0-based `col`."""
+    return stmt.column_name(col)
