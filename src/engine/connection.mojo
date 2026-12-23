@@ -25,7 +25,8 @@ from src.storage.btree_cell import (
     decode_table_leaf_cell_with_overflow,
     encode_table_leaf_cell_with_overflow,
 )
-from src.sql.tokenizer import tokenize_sql, Token, TK_EOF, TK_VARIABLE, TK_INTEGER, TK_FLOAT, TK_STRING, TK_BLOB, TK_NULL
+from src.sql.tokenizer import tokenize_sql, Token, TK_EOF, TK_VARIABLE, TK_INTEGER, TK_FLOAT, TK_STRING, TK_BLOB, TK_NULL, split_sql_statements
+from src.sql.tokenizer import TK_ON as TK_ON_KW, TK_UPDATE as TK_UPDATE_KW, TK_COMMA as TK_COMMA_KW, TK_WHEN as TK_WHEN_KW, TK_BEGIN as TK_BEGIN_KW, TK_END as TK_END_KW, TK_DOT as TK_DOT_KW, TK_ID as TK_ID_KW
 from src.sql.parser import (
     parse_sql,
     ASTStatement,
@@ -271,6 +272,9 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
     var read_only_reason: String  # set when the file uses features LeanSQL cannot write back faithfully
     var schema_cookie: UInt32
     var app_id: UInt32
+    var _stmt_depth: Int  # nesting of statements (trigger bodies run nested)
+    var _view_depth: Int  # nesting of view expansion (detects circular views)
+    var _active_triggers: List[String]  # triggers currently firing (no recursive re-entry)
 
     def __init__(out self, database: String = ":memory:"):
         self.database = database
@@ -294,6 +298,9 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         self.read_only_reason = ""
         self.schema_cookie = 0
         self.app_id = 0
+        self._stmt_depth = 0
+        self._view_depth = 0
+        self._active_triggers = List[String]()
         if self.database != ":memory:" and self.database != "":
             try:
                 self._load_from_disk()
@@ -323,6 +330,9 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         self.read_only_reason = copy.read_only_reason
         self.schema_cookie = copy.schema_cookie
         self.app_id = copy.app_id
+        self._stmt_depth = copy._stmt_depth
+        self._view_depth = copy._view_depth
+        self._active_triggers = copy._active_triggers.copy()
 
     def __init__(out self, *, deinit move: Self):
         self.database = move.database^
@@ -346,6 +356,9 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         self.read_only_reason = move.read_only_reason^
         self.schema_cookie = move.schema_cookie
         self.app_id = move.app_id
+        self._stmt_depth = move._stmt_depth
+        self._view_depth = move._view_depth
+        self._active_triggers = move._active_triggers^
 
     def register_function(mut self, name: String, f: def(List[Value]) thin -> Value):
         """ Registers a custom scalar SQL function for execution."""
@@ -678,7 +691,10 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
             raise Error("attempt to write a readonly database: " + self.read_only_reason)
 
     def _persist(mut self) raises:
-        """ Writes changes now in autocommit mode; inside a transaction defers them to COMMIT."""
+        """ Writes changes now in autocommit mode; inside a transaction defers them to COMMIT.
+        Statements nested in a trigger leave writing to the outer statement."""
+        if self._stmt_depth > 1:
+            return
         if not self.autocommit_mode:
             self.dirty = True
             return
@@ -1501,6 +1517,8 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         var inserted = List[Int64]()
         try:
             for r in range(len(new_rows)):
+                var no_old = List[Value]()
+                self._fire_triggers(tbl_def, TRIGGER_BEFORE, TRIGGER_EVENT_INSERT, no_old, new_rows[r], -1, List[String]())
                 var row_vals = new_rows[r].copy()
                 var rowid = self._assign_rowid(t_idx, row_vals)
                 self.tables[btree_idx].insert(rowid, encode_record(row_vals))
@@ -1512,25 +1530,109 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
             self.schema.tables[t_idx].auto_rowid = auto_snapshot
             raise e^
 
+        # Fire AFTER INSERT triggers (per row), then write the statement and its effects once
+        for r in range(len(new_rows)):
+            var no_old = List[Value]()
+            self._fire_triggers(tbl_def, TRIGGER_AFTER, TRIGGER_EVENT_INSERT, no_old, new_rows[r], inserted[r], List[String]())
         if len(inserted) > 0:
             self.last_rowid = inserted[len(inserted) - 1]
         self.change_count = len(inserted)
         self.total_change_count += len(inserted)
         self._persist()
 
-        # Fire AFTER INSERT triggers
-        var trgs = self.schema.find_triggers_for_table(tbl_def.name, TRIGGER_AFTER, TRIGGER_EVENT_INSERT)
-        for r in range(len(new_rows)):
-            for t_i in range(len(trgs)):
-                var trg_sql = trgs[t_i].action_sql
-                if trg_sql == "":
+    def _trigger_parts(self, trg: TriggerDef, mut when_sql: String, mut update_of: List[String], mut body: List[String]) raises:
+        """ Splits a stored CREATE TRIGGER into its WHEN expression, UPDATE OF columns and body
+        statements, using token source spans so the body text is executed exactly as written."""
+        var sql = trg.sql
+        var toks = tokenize_sql(sql)
+        var b = sql.as_bytes()
+        var i = 0
+        while i < len(toks) and toks[i].token_type != TK_ON_KW:
+            if toks[i].token_type == TK_UPDATE_KW and i + 1 < len(toks) and nocase_compare(toks[i + 1].text, "OF") == 0:
+                var k = i + 2
+                while k < len(toks) and toks[k].token_type != TK_ON_KW:
+                    if toks[k].token_type != TK_COMMA_KW:
+                        update_of.append(toks[k].text)
+                    k += 1
+                i = k
+                break
+            i += 1
+        var begin_idx = -1
+        var when_idx = -1
+        while i < len(toks):
+            if toks[i].token_type == TK_WHEN_KW and when_idx < 0:
+                when_idx = i
+            if toks[i].token_type == TK_BEGIN_KW:
+                begin_idx = i
+                break
+            i += 1
+        var end_idx = -1
+        var j = len(toks) - 1
+        while j > begin_idx:
+            if toks[j].token_type == TK_END_KW:
+                end_idx = j
+                break
+            j -= 1
+        if begin_idx < 0 or end_idx < 0:
+            raise Error("malformed trigger definition: " + trg.name)
+        if when_idx >= 0 and when_idx + 1 < begin_idx:
+            when_sql = String(StringSlice(unsafe_from_utf8=b[toks[when_idx + 1].start:toks[begin_idx - 1].end]))
+        if end_idx > begin_idx + 1:
+            var body_sql = String(StringSlice(unsafe_from_utf8=b[toks[begin_idx + 1].start:toks[end_idx - 1].end]))
+            body = split_sql_statements(body_sql)
+
+    def _fire_triggers(
+            mut self,
+            tbl: TableDef,
+            timing: Int,
+            event: Int,
+            old_vals: List[Value],
+            new_vals: List[Value],
+            rowid: Int64,
+            assigned: List[String],
+        ) raises:
+        """ Runs the FOR EACH ROW triggers of `tbl` for one row, with OLD./NEW. bound as values.
+        A trigger does not fire recursively from its own body (SQLite's default)."""
+        for t in range(len(self.schema.triggers)):
+            var trg = self.schema.triggers[t].copy()
+            if nocase_compare(trg.table_name, tbl.name) != 0 or trg.timing != timing or trg.event_type != event:
+                continue
+            var active = False
+            for a in range(len(self._active_triggers)):
+                if nocase_compare(self._active_triggers[a], trg.name) == 0:
+                    active = True
+            if active:
+                continue
+            var when_sql = String()
+            var update_of = List[String]()
+            var body = List[String]()
+            self._trigger_parts(trg, when_sql, update_of, body)
+            if len(update_of) > 0:
+                var hit = False
+                for u in range(len(update_of)):
+                    for a in range(len(assigned)):
+                        if nocase_compare(update_of[u], assigned[a]) == 0:
+                            hit = True
+                if not hit:
                     continue
-                for c in range(len(tbl_def.columns)):
-                    var lit = _sql_literal(new_rows[r][c]) if c < len(new_rows[r]) else String("NULL")
-                    trg_sql = _replace_qualified_ref(trg_sql, "NEW." + tbl_def.columns[c].name, lit)
-                var d_rows = List[Row]()
-                var d_cols = List[String]()
-                self._execute_internal(trg_sql, d_rows, d_cols)
+            if when_sql != "":
+                var w_toks = _bind_old_new(tokenize_sql(when_sql), tbl, old_vals, new_vals, rowid)
+                var p = 0
+                var w_expr = parse_expr(w_toks, p)
+                var empty_row = Row(List[Value](), List[String]())
+                if not _is_true(eval_expr_row(w_expr, empty_row, List[String](), fn_registry=Optional(self.fn_registry.copy()))):
+                    continue
+            self._active_triggers.append(trg.name)
+            try:
+                for k in range(len(body)):
+                    var toks = _bind_old_new(tokenize_sql(body[k]), tbl, old_vals, new_vals, rowid)
+                    var d_rows = List[Row]()
+                    var d_cols = List[String]()
+                    self._execute_tokens(toks, body[k], d_rows, d_cols)
+            except e:
+                _ = self._active_triggers.pop()
+                raise e^
+            _ = self._active_triggers.pop()
 
     def _execute_internal(mut self, sql: String, mut out_rows: List[Row], mut out_cols: List[String]) raises:
         self._execute_tokens(tokenize_sql(sql), sql, out_rows, out_cols)
@@ -1553,8 +1655,47 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         )
         if is_write:
             self._check_writable()
-        # Pick up changes committed by other connections before reading or writing.
-        self._sync_if_stale()
+        if self._stmt_depth == 0:
+            # Pick up changes committed by other connections before reading or writing.
+            self._sync_if_stale()
+
+        # A top-level DML statement on a table with triggers is undone as a whole (including
+        # everything its triggers did) if any part fails.
+        var full_snapshot = False
+        var snap_tables = List[MemBTree]()
+        var snap_schema = SchemaCatalog()
+        if self._stmt_depth == 0 and (st == STMT_INSERT or st == STMT_UPDATE or st == STMT_DELETE):
+            var target: String
+            if st == STMT_INSERT:
+                target = ast.insert_stmt[0].table_name
+            elif st == STMT_UPDATE:
+                target = ast.update_stmt[0].table_name
+            else:
+                target = ast.delete_stmt[0].table_name
+            if self._table_has_triggers(target):
+                full_snapshot = True
+                snap_tables = self.tables.copy()
+                snap_schema = self.schema.copy()
+
+        self._stmt_depth += 1
+        try:
+            self._dispatch_statement(ast, sql, out_rows, out_cols)
+        except e:
+            self._stmt_depth -= 1
+            if full_snapshot:
+                self.tables = snap_tables^
+                self.schema = snap_schema^
+            raise e^
+        self._stmt_depth -= 1
+
+    def _table_has_triggers(self, table_name: String) -> Bool:
+        for i in range(len(self.schema.triggers)):
+            if nocase_compare(self.schema.triggers[i].table_name, table_name) == 0:
+                return True
+        return False
+
+    def _dispatch_statement(mut self, ast: ASTStatement, sql: String, mut out_rows: List[Row], mut out_cols: List[String]) raises:
+        var st = ast.stmt_type
 
         # 1. CREATE TABLE
         if st == STMT_CREATE_TABLE:
@@ -1726,22 +1867,33 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
 
             # Compute every new row first, then apply them atomically.
             var old_rowids = List[Int64]()
+            var old_values = List[List[Value]]()
             var new_values = List[List[Value]]()
+            var eval_names = col_names.copy()
+            eval_names.append("rowid")
             var n_cells = self.tables[btree_idx].cell_count()
             for i in range(n_cells):
                 var cell = self.tables[btree_idx].get_cell(i)
                 var row_vals = self._full_row_values(tbl_def, cell.rowid, cell.payload)
-                var row = Row(row_vals, col_names)
+                var eval_vals = row_vals.copy()
+                eval_vals.append(Value.of_int(cell.rowid))
+                var row = Row(eval_vals, eval_names)
                 if len(upd.where_expr) > 0:
-                    if not _is_true(eval_expr_row(upd.where_expr[0], row, col_names, fn_registry=fn_reg)):
+                    if not _is_true(eval_expr_row(upd.where_expr[0], row, eval_names, fn_registry=fn_reg)):
                         continue
                 var new_vals = row_vals.copy()
                 for s in range(len(upd.assignments)):
                     var c = tbl_def.find_column_index(upd.assignments[s].col_name)
-                    new_vals[c] = eval_expr_row(upd.assignments[s].expr, row, col_names, fn_registry=fn_reg)
+                    new_vals[c] = eval_expr_row(upd.assignments[s].expr, row, eval_names, fn_registry=fn_reg)
                 old_rowids.append(cell.rowid)
+                old_values.append(row_vals^)
                 new_values.append(new_vals^)
 
+            var assigned = List[String]()
+            for s in range(len(upd.assignments)):
+                assigned.append(upd.assignments[s].col_name)
+            for i in range(len(old_rowids)):
+                self._fire_triggers(tbl_def, TRIGGER_BEFORE, TRIGGER_EVENT_UPDATE, old_values[i], new_values[i], old_rowids[i], assigned)
             var bt_snapshot = self.tables[btree_idx].copy()
             var changed = List[Int64]()
             try:
@@ -1766,20 +1918,12 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 if changed[i] >= self.schema.tables[t_idx].auto_rowid:
                     self.schema.tables[t_idx].auto_rowid = changed[i] + 1
 
+            for i in range(len(changed)):
+                self._fire_triggers(tbl_def, TRIGGER_AFTER, TRIGGER_EVENT_UPDATE, old_values[i], new_values[i], changed[i], assigned)
             var rows_updated = len(changed)
             self.change_count = rows_updated
             self.total_change_count += rows_updated
             self._persist()
-
-            # Fire AFTER UPDATE triggers
-            if rows_updated > 0:
-                var trgs = self.schema.find_triggers_for_table(tbl_def.name, TRIGGER_AFTER, TRIGGER_EVENT_UPDATE)
-                for t_i in range(len(trgs)):
-                    var trg_sql = trgs[t_i].action_sql
-                    if trg_sql != "":
-                        var d_rows = List[Row]()
-                        var d_cols = List[String]()
-                        self._execute_internal(trg_sql, d_rows, d_cols)
 
         # 7. DELETE
         elif st == STMT_DELETE:
@@ -1824,39 +1968,40 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                     raise Error("Virtual table module not found: " + tbl_def.virtual_module)
 
             var to_delete = List[Int64]()
+            var deleted_values = List[List[Value]]()
+            var del_eval_names = col_names.copy()
+            del_eval_names.append("rowid")
             var n_cells = self.tables[btree_idx].cell_count()
 
             for i in range(n_cells):
                 var cell = self.tables[btree_idx].get_cell(i)
                 var row_vals = self._full_row_values(tbl_def, cell.rowid, cell.payload)
-                var row = Row(row_vals, col_names)
+                var eval_vals = row_vals.copy()
+                eval_vals.append(Value.of_int(cell.rowid))
+                var row = Row(eval_vals, del_eval_names)
 
                 var matches = True
                 if len(del_stmt.where_expr) > 0:
-                    var w_res = eval_expr_row(del_stmt.where_expr[0], row, col_names, fn_registry=fn_reg)
+                    var w_res = eval_expr_row(del_stmt.where_expr[0], row, del_eval_names, fn_registry=fn_reg)
                     if not _is_true(w_res):
                         matches = False
 
                 if matches:
                     to_delete.append(cell.rowid)
+                    deleted_values.append(row_vals^)
 
+            var no_new = List[Value]()
+            for i in range(len(to_delete)):
+                self._fire_triggers(tbl_def, TRIGGER_BEFORE, TRIGGER_EVENT_DELETE, deleted_values[i], no_new, to_delete[i], List[String]())
             for i in range(len(to_delete)):
                 _ = self.tables[btree_idx].delete(to_delete[i])
+            for i in range(len(to_delete)):
+                self._fire_triggers(tbl_def, TRIGGER_AFTER, TRIGGER_EVENT_DELETE, deleted_values[i], no_new, to_delete[i], List[String]())
 
             var rows_deleted = len(to_delete)
             self.change_count = rows_deleted
             self.total_change_count += rows_deleted
             self._persist()
-
-            # Fire AFTER DELETE triggers
-            if rows_deleted > 0:
-                var trgs = self.schema.find_triggers_for_table(tbl_def.name, TRIGGER_AFTER, TRIGGER_EVENT_DELETE)
-                for t_i in range(len(trgs)):
-                    var trg_sql = trgs[t_i].action_sql
-                    if trg_sql != "":
-                        var d_rows = List[Row]()
-                        var d_cols = List[String]()
-                        self._execute_internal(trg_sql, d_rows, d_cols)
 
         # 8. SELECT
         elif st == STMT_SELECT:
@@ -2043,6 +2188,13 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                     for k in range(len(self.schema.tables[t_idx].auto_indexes[a].columns)):
                         if nocase_compare(self.schema.tables[t_idx].auto_indexes[a].columns[k], old_c) == 0:
                             self.schema.tables[t_idx].auto_indexes[a].columns[k] = new_c
+                # Triggers on the table, and triggers/views that reference it, use the new name too.
+                for i in range(len(self.schema.triggers)):
+                    if nocase_compare(self.schema.triggers[i].table_name, tbl.name) == 0 or _sql_mentions(self.schema.triggers[i].sql, tbl.name):
+                        self.schema.triggers[i].sql = rename_identifier_in_sql(self.schema.triggers[i].sql, old_c, new_c, False)
+                for v in range(len(self.schema.views)):
+                    if _sql_mentions(self.schema.views[v].sql, tbl.name):
+                        self.schema.views[v].sql = rename_identifier_in_sql(self.schema.views[v].sql, old_c, new_c, False)
                 for i in range(len(self.schema.indices)):
                     if nocase_compare(self.schema.indices[i].table_name, tbl.name) == 0:
                         self.schema.indices[i].sql = rename_identifier_in_sql(self.schema.indices[i].sql, old_c, new_c, True)
@@ -2084,9 +2236,29 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                     self.change_count = 0
                     return
                 raise Error("trigger " + ct.name + " already exists")
-            if self.schema.find_table_index(ct.table_name) < 0:
+            var tt_idx = self.schema.find_table_index(ct.table_name)
+            if tt_idx < 0:
+                if self.schema.find_view(ct.table_name):
+                    raise Error("cannot create trigger on view: " + ct.table_name)
                 raise Error("no such table: main." + ct.table_name)
-            self.schema.add_trigger(TriggerDef(ct.name, ct.timing, ct.event_type, ct.table_name, ct.action_sql, canonical_create_sql(sql)))
+            var new_trg = TriggerDef(ct.name, ct.timing, ct.event_type, ct.table_name, ct.action_sql, canonical_create_sql(sql))
+            # Validate the body now (SQLite rejects a malformed trigger at CREATE time).
+            var when_sql = String()
+            var update_of = List[String]()
+            var body = List[String]()
+            self._trigger_parts(new_trg, when_sql, update_of, body)
+            if len(body) == 0:
+                raise Error("trigger " + ct.name + " has an empty body")
+            var t_tbl = self.schema.tables[tt_idx].copy()
+            var nulls = List[Value]()
+            for _ in range(len(t_tbl.columns)):
+                nulls.append(Value.of_null())
+            for k in range(len(body)):
+                _ = parse_sql(_bind_old_new(tokenize_sql(body[k]), t_tbl, nulls, nulls, 0))
+            if when_sql != "":
+                var p = 0
+                _ = parse_expr(_bind_old_new(tokenize_sql(when_sql), t_tbl, nulls, nulls, 0), p)
+            self.schema.add_trigger(new_trg)
             self.change_count = 0
             self._persist()
 
@@ -2141,6 +2313,111 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
             self._resolve_subqueries(expr.args[i])
 
     def _execute_select_internal(mut self, sel: SelectStmt, mut out_rows: List[Row], mut out_col_names: List[String]) raises:
+        """ Executes a SELECT. CTE tables it materializes exist only while it runs."""
+        var n_schema_tables = len(self.schema.tables)
+        var n_btrees = len(self.tables)
+        try:
+            self._execute_select_core(sel, out_rows, out_col_names)
+        except e:
+            self._drop_temp_relations(n_schema_tables, n_btrees)
+            raise e^
+        self._drop_temp_relations(n_schema_tables, n_btrees)
+
+    def _drop_temp_relations(mut self, n_schema_tables: Int, n_btrees: Int):
+        while len(self.schema.tables) > n_schema_tables:
+            _ = self.schema.tables.pop()
+        while len(self.tables) > n_btrees:
+            _ = self.tables.pop()
+
+    def _load_relation(
+            mut self,
+            name: String,
+            prefix: String,
+            qualify: Bool,
+            mut col_names: List[String],
+            mut hidden: List[Bool],
+            mut rows: List[List[Value]],
+        ) raises:
+        """ Appends the columns and rows of a table, CTE, virtual table or view.
+
+        Tables get a trailing hidden `rowid` column (also reachable as oid / _rowid_), which
+        `SELECT *` leaves out. With `qualify`, names are prefixed `alias.` (used by JOINs)."""
+        var q = prefix + "." if qualify else String()
+        var t_idx = self.schema.find_table_index(name)
+        if t_idx >= 0:
+            var tbl = self.schema.tables[t_idx].copy()
+            if tbl.is_virtual:
+                var mod_idx = -1
+                for i in range(len(self.vtab_modules)):
+                    if nocase_compare(self.vtab_modules[i].module_name, tbl.virtual_module) == 0:
+                        mod_idx = i
+                        break
+                if mod_idx < 0:
+                    raise Error("Virtual table module not found: " + tbl.virtual_module)
+                var vtab_opt = self.vtab_modules[mod_idx].get_table(name)
+                if not vtab_opt:
+                    return
+                var vt = vtab_opt.value()
+                for c in range(len(vt.column_names)):
+                    col_names.append(q + vt.column_names[c])
+                    hidden.append(False)
+                col_names.append(q + "rowid")
+                hidden.append(True)
+                for r_idx in range(len(vt.rows)):
+                    var vals = List[Value]()
+                    for c in range(len(vt.rows[r_idx])):
+                        vals.append(vt.rows[r_idx][c].copy())
+                    while len(vals) < len(vt.column_names):
+                        vals.append(Value.of_null())
+                    vals.append(Value.of_int(Int64(r_idx + 1)))
+                    rows.append(vals^)
+                return
+            for c in range(len(tbl.columns)):
+                col_names.append(q + tbl.columns[c].name)
+                hidden.append(False)
+            col_names.append(q + "rowid")
+            hidden.append(True)
+            var bt = self.tables[tbl.btree_idx].copy()
+            for i in range(bt.cell_count()):
+                var cell = bt.get_cell(i)
+                var vals = self._full_row_values(tbl, cell.rowid, cell.payload)
+                vals.append(Value.of_int(cell.rowid))
+                rows.append(vals^)
+            return
+
+        var view_opt = self.schema.find_view(name)
+        if view_opt:
+            if self._view_depth >= 64:
+                raise Error("view " + name + " is circularly defined")
+            var ast = parse_sql(tokenize_sql(view_opt.value().sql))
+            if len(ast.create_view_stmt) == 0 or len(ast.create_view_stmt[0].select_stmt) == 0:
+                raise Error("malformed view definition: " + name)
+            var cv = ast.create_view_stmt[0].copy()
+            var v_rows = List[Row]()
+            var v_cols = List[String]()
+            self._view_depth += 1
+            try:
+                self._execute_select_internal(cv.select_stmt[0].copy(), v_rows, v_cols)
+            except e:
+                self._view_depth -= 1
+                raise e^
+            self._view_depth -= 1
+            if len(cv.column_names) > 0:
+                if len(cv.column_names) != len(v_cols):
+                    raise Error("expected " + String(len(cv.column_names)) + " columns for '" + name + "' but got " + String(len(v_cols)))
+                v_cols = cv.column_names.copy()
+            for c in range(len(v_cols)):
+                col_names.append(q + v_cols[c])
+                hidden.append(False)
+            for r in range(len(v_rows)):
+                var vals = List[Value]()
+                for c in range(len(v_rows[r].values)):
+                    vals.append(v_rows[r].values[c].copy())
+                rows.append(vals^)
+            return
+        raise Error("no such table: " + name)
+
+    def _execute_select_core(mut self, sel: SelectStmt, mut out_rows: List[Row], mut out_col_names: List[String]) raises:
         """ Executes a SELECT query AST directly in pure Mojo."""
         var empty_row = Row(List[Value](), List[String]())
         var fn_reg = Optional(self.fn_registry.copy())
@@ -2264,6 +2541,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         # Check virtual sqlite_master / sqlite_schema
         var is_master = nocase_compare(sel.table_name, "sqlite_master") == 0 or nocase_compare(sel.table_name, "sqlite_schema") == 0
         var table_col_names = List[String]()
+        var hidden_cols = List[Bool]()  # parallel to table_col_names: hidden rowid columns
         var candidate_rows = List[Row]()
 
         if is_master:
@@ -2340,95 +2618,29 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 candidate_rows.append(sub_res_rows[r].copy())
 
         else:
-            # Check if table is a View
-            var view_opt = self.schema.find_view(sel.table_name)
-            if view_opt:
-                var v_tokens = tokenize_sql(view_opt.value().sql if view_opt.value().sql != "" else "SELECT * FROM " + sel.table_name)
-                # If sql was not stored directly, execute view
-            # B. Query over a Table (with optional JOINs)
-            var tbl_opt = self.schema.find_table(sel.table_name)
-            if not tbl_opt:
-                raise Error("no such table: " + sel.table_name)
-            var tbl_def = tbl_opt.value()
-            if tbl_def.is_virtual:
-                var mod_idx = -1
-                for i in range(len(self.vtab_modules)):
-                    if nocase_compare(self.vtab_modules[i].module_name, tbl_def.virtual_module) == 0:
-                        mod_idx = i
-                        break
-                if mod_idx >= 0:
-                    var vtab_opt = self.vtab_modules[mod_idx].get_table(sel.table_name)
-                    if vtab_opt:
-                        var vt = vtab_opt.value()
-                        var prefix = sel.table_alias if sel.table_alias != "" else sel.table_name
-                        for c in range(len(vt.column_names)):
-                            var cname = vt.column_names[c]
-                            if len(sel.joins) > 0:
-                                table_col_names.append(prefix + "." + cname)
-                            else:
-                                table_col_names.append(cname)
-                        for r_idx in range(len(vt.rows)):
-                            var r = vt.rows[r_idx]
-                            var row_v = List[Value]()
-                            for c in range(len(r)):
-                                row_v.append(r[c].copy())
-                            candidate_rows.append(Row(row_v, table_col_names.copy()))
-                else:
-                    raise Error("Virtual table module not found: " + tbl_def.virtual_module)
-            else:
-                var btree_idx = tbl_def.btree_idx
-                var prefix = sel.table_alias if sel.table_alias != "" else sel.table_name
-                for c in range(len(tbl_def.columns)):
-                    var cname = tbl_def.columns[c].name
-                    if len(sel.joins) > 0:
-                        table_col_names.append(prefix + "." + cname)
-                    else:
-                        table_col_names.append(cname)
+            # B. Query over a table, CTE, view or virtual table (with optional JOINs)
+            var prefix = sel.table_alias if sel.table_alias != "" else sel.table_name
+            var rel_rows = List[List[Value]]()
+            self._load_relation(sel.table_name, prefix, len(sel.joins) > 0, table_col_names, hidden_cols, rel_rows)
+            for r in range(len(rel_rows)):
+                candidate_rows.append(Row(rel_rows[r], table_col_names))
 
-                var n_cells = self.tables[btree_idx].cell_count()
-
-                for i in range(n_cells):
-                    var cell = self.tables[btree_idx].get_cell(i)
-                    var raw_vals = decode_record(cell.payload)
-                    while len(raw_vals) < len(tbl_def.columns):
-                        var c_idx = len(raw_vals)
-                        if tbl_def.columns[c_idx].has_default:
-                            raw_vals.append(tbl_def.columns[c_idx].default_value.copy())
-                        else:
-                            raw_vals.append(Value.of_null())
-                    var row = Row(raw_vals, table_col_names)
-                    candidate_rows.append(row^)
+        while len(hidden_cols) < len(table_col_names):
+            hidden_cols.append(False)
 
         # Process multi-table JOINs
         for j_idx in range(len(sel.joins)):
             var join_cl = sel.joins[j_idx]
-            var j_tbl_opt = self.schema.find_table(join_cl.table_name)
-            if not j_tbl_opt:
-                raise Error("no such table: " + join_cl.table_name)
-            var j_tbl_def = j_tbl_opt.value()
-            var j_btree_idx = j_tbl_def.btree_idx
-
             var j_col_names = List[String]()
+            var j_hidden = List[Bool]()
+            var j_rows = List[List[Value]]()
             var j_prefix = join_cl.table_alias if join_cl.table_alias != "" else join_cl.table_name
-            for c in range(len(j_tbl_def.columns)):
-                j_col_names.append(j_prefix + "." + j_tbl_def.columns[c].name)
+            self._load_relation(join_cl.table_name, j_prefix, True, j_col_names, j_hidden, j_rows)
 
             var new_table_col_names = table_col_names.copy()
             for c in range(len(j_col_names)):
                 new_table_col_names.append(j_col_names[c])
-
-            var j_rows = List[List[Value]]()
-            var j_n_cells = self.tables[j_btree_idx].cell_count()
-            for i in range(j_n_cells):
-                var cell = self.tables[j_btree_idx].get_cell(i)
-                var raw_vals = decode_record(cell.payload)
-                while len(raw_vals) < len(j_tbl_def.columns):
-                    var c_idx = len(raw_vals)
-                    if j_tbl_def.columns[c_idx].has_default:
-                        raw_vals.append(j_tbl_def.columns[c_idx].default_value.copy())
-                    else:
-                        raw_vals.append(Value.of_null())
-                j_rows.append(raw_vals^)
+                hidden_cols.append(j_hidden[c])
 
             var next_candidates = List[Row]()
             for r1 in range(len(candidate_rows)):
@@ -2497,14 +2709,26 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                     break
 
         if sel.is_star:
-            out_col_names = table_col_names.copy()
+            for c in range(len(table_col_names)):
+                if not hidden_cols[c]:
+                    out_col_names.append(table_col_names[c])
         else:
             for c in range(len(sel.columns)):
                 var col = sel.columns[c]
-                if col.col_alias != "":
+                if col.expr.kind == EXPR_STAR:
+                    # `*` or `t.*` mixed with other columns: expand to the visible columns
+                    var star_pos = _star_positions(col.expr, table_col_names, hidden_cols, sel)
+                    for k in range(len(star_pos)):
+                        var full = table_col_names[star_pos[k]]
+                        var dot = full.find(".")
+                        out_col_names.append(String(full[byte=dot + 1:]) if dot >= 0 else full)
+                elif col.col_alias != "":
                     out_col_names.append(col.col_alias)
                 elif col.expr.kind == EXPR_COLUMN:
-                    out_col_names.append(col.expr.col_name)
+                    # SQLite labels `t.col` as `col`
+                    var cn = col.expr.col_name
+                    var cdot = cn.find(".")
+                    out_col_names.append(String(cn[byte=cdot + 1:]) if cdot >= 0 else cn)
                 elif col.expr.kind == EXPR_FUNC:
                     out_col_names.append(col.expr.func_name)
                 else:
@@ -2811,7 +3035,8 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 var row_vals = List[Value]()
                 if sel.is_star:
                     for c in range(len(row)):
-                        row_vals.append(row[c].copy())
+                        if c >= len(hidden_cols) or not hidden_cols[c]:
+                            row_vals.append(row[c].copy())
                 else:
                     for c in range(len(sel.columns)):
                         var col = sel.columns[c]
@@ -2865,6 +3090,10 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                                     row_vals.append(Value.of_null())
                             else:
                                 row_vals.append(Value.of_int(Int64(row_offset_in_p + 1)))
+                        elif col.expr.kind == EXPR_STAR:
+                            var star_pos = _star_positions(col.expr, table_col_names, hidden_cols, sel)
+                            for k in range(len(star_pos)):
+                                row_vals.append(row[star_pos[k]].copy())
                         else:
                             var v = eval_expr_row(col.expr, row, table_col_names, fn_registry=fn_reg)
                             row_vals.append(v^)
@@ -3256,4 +3485,69 @@ def bind_parameters(tokens: List[Token], params: List[Value], names: List[String
                 res.append(_literal_token(params[idx - 1]))
     if len(names) == 0 and len(params) != max_idx:
         raise Error("Incorrect number of bindings supplied. The current statement uses " + String(max_idx) + ", and there are " + String(len(params)) + " supplied.")
+    return res^
+
+
+def _bind_old_new(tokens: List[Token], tbl: TableDef, old_vals: List[Value], new_vals: List[Value], rowid: Int64) raises -> List[Token]:
+    """ Replaces OLD.col / NEW.col (and .rowid) with literal tokens holding the row's values."""
+    var res = List[Token](capacity=len(tokens))
+    var i = 0
+    while i < len(tokens):
+        var t = tokens[i]
+        if (
+            i + 2 < len(tokens)
+            and tokens[i + 1].token_type == TK_DOT_KW
+            and (nocase_compare(t.text, "NEW") == 0 or nocase_compare(t.text, "OLD") == 0)
+            and (t.token_type == TK_ID_KW)
+        ):
+            var is_new = nocase_compare(t.text, "NEW") == 0
+            var vals = new_vals.copy() if is_new else old_vals.copy()
+            var col = tokens[i + 2].text
+            if len(vals) == 0:
+                raise Error("no such column: " + t.text + "." + col)
+            var lc = col.lower()
+            if lc == "rowid" or lc == "oid" or lc == "_rowid_":
+                res.append(_literal_token(Value.of_int(rowid)))
+            else:
+                var c = tbl.find_column_index(col)
+                if c < 0:
+                    raise Error("no such column: " + t.text + "." + col)
+                res.append(_literal_token(vals[c] if c < len(vals) else Value.of_null()))
+            i += 3
+            continue
+        res.append(t.copy())
+        i += 1
+    return res^
+
+
+def _sql_mentions(sql: String, name: String) raises -> Bool:
+    """ True if `name` appears as an identifier token in `sql`."""
+    var toks = tokenize_sql(sql)
+    for i in range(len(toks)):
+        if (toks[i].token_type == TK_ID_KW or (toks[i].token_type == TK_STRING and toks[i].double_quoted)) and nocase_compare(toks[i].text, name) == 0:
+            return True
+    return False
+
+
+def _star_positions(star: Expr, col_names: List[String], hidden: List[Bool], sel: SelectStmt) -> List[Int]:
+    """ Column positions selected by `*` (all visible columns) or `t.*` (those of table/alias t)."""
+    var res = List[Int]()
+    var qual = String()
+    if star.col_name.endswith(".*"):
+        qual = String(star.col_name[byte=0:star.col_name.byte_length() - 2])
+    for c in range(len(col_names)):
+        if c < len(hidden) and hidden[c]:
+            continue
+        if qual != "":
+            var name = col_names[c]
+            var dot = name.find(".")
+            if dot >= 0:
+                if nocase_compare(String(name[byte=0:dot]), qual) != 0:
+                    continue
+            else:
+                # unqualified names: single-table query; t.* must name that table or its alias
+                var base = sel.table_alias if sel.table_alias != "" else sel.table_name
+                if nocase_compare(base, qual) != 0:
+                    continue
+        res.append(c)
     return res^

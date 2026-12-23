@@ -219,6 +219,51 @@ class Differential(unittest.TestCase):
             con.close()
         self.both(scenario)
 
+    # -- rowid, views, CTEs, triggers, ALTER propagation ------------------------------------
+    def test_query_side_semantics(self):
+        def scenario(mod, path, log):
+            con = mod.connect(path, isolation_level=None)
+
+            def q(sql, args=()):
+                log.append(_outcome(lambda: con.execute(sql, args).fetchall()))
+
+            q("CREATE TABLE t (a TEXT, n INT)")
+            q("INSERT INTO t VALUES ('x', 1), ('y', 2), ('z', 3)")
+            q("WITH c AS (SELECT a FROM t) SELECT * FROM c")
+            q("SELECT name FROM sqlite_master WHERE type = 'table'")  # CTE must not leak
+            q("SELECT rowid, oid, _rowid_, a FROM t WHERE rowid > 1")
+            q("UPDATE t SET n = n * 10 WHERE rowid = 3")
+            q("DELETE FROM t WHERE oid = 1")
+            q("SELECT rowid, * FROM t")
+            q("SELECT t.*, rowid FROM t")
+            q("CREATE VIEW v(name, num) AS SELECT a, n FROM t WHERE n > 1")
+            q("SELECT * FROM v ORDER BY num DESC")
+            q("CREATE VIEW vv AS SELECT name FROM v")
+            q("SELECT * FROM vv")
+            q("SELECT t.a, v.num FROM t JOIN v ON t.a = v.name ORDER BY v.num")
+            q("CREATE TABLE log (m TEXT)")
+            q("CREATE TRIGGER tu AFTER UPDATE OF n ON t WHEN NEW.n > 100 BEGIN "
+              "INSERT INTO log VALUES (OLD.a || ':' || OLD.n || '->' || NEW.n); INSERT INTO log VALUES ('second'); END")
+            q("CREATE TRIGGER tb BEFORE INSERT ON t BEGIN INSERT INTO log VALUES ('before ' || NEW.a); END")
+            q("CREATE TRIGGER td AFTER DELETE ON t BEGIN INSERT INTO log VALUES ('deleted ' || OLD.a || ' ' || OLD.rowid); END")
+            q("UPDATE t SET n = n * 10")
+            q("UPDATE t SET a = a || '!'")
+            q("INSERT INTO t VALUES ('w', 5)")
+            q("DELETE FROM t WHERE a = 'w'")
+            q("SELECT m FROM log ORDER BY rowid")
+            q("CREATE TRIGGER bad AFTER INSERT ON t BEGIN INSRT INTO log VALUES (1); END")
+            q("CREATE TRIGGER fail AFTER INSERT ON t BEGIN INSERT INTO nowhere VALUES (1); END")
+            q("INSERT INTO t VALUES ('q', 9)")                       # trigger fails -> whole insert undone
+            q("SELECT COUNT(*) FROM t WHERE a = 'q'")
+            q("SELECT COUNT(*) FROM log")
+            q("DROP TRIGGER fail")
+            q("ALTER TABLE t RENAME COLUMN n TO num")
+            q("SELECT * FROM v ORDER BY num")
+            q("UPDATE t SET num = 5000 WHERE a = 'z!'")
+            q("SELECT m FROM log ORDER BY rowid DESC LIMIT 2")
+            con.close()
+        self.both(scenario)
+
 
 class EngineIdentity(unittest.TestCase):
     def test_backed_by_leansql_not_system_sqlite(self):

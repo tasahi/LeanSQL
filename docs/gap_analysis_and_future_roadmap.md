@@ -150,6 +150,10 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 
 ---
 
+### Phase 8: Query-Side Semantics (**Completed** — see [phase_8_walkthrough.md](stages/phase_8_walkthrough.md))
+- **Deliverables**: hidden `rowid` column; views in FROM/JOIN; CTE scoping; trigger engine (per-row, OLD/NEW, WHEN, UPDATE OF, atomic with its statement); RENAME COLUMN propagation; `*`/`t.*` anywhere in a column list.
+- **Verification**: Suite 35 (22 assertions, SQLite-checked files) and a 33-step differential scenario against `sqlite3` in Suite 34.
+
 ### Phase 7: Python DB-API Driver on the LeanSQL Engine (**Completed** — see [phase_7_walkthrough.md](stages/phase_7_walkthrough.md))
 - **Why**: The Python tests had been passing against the system SQLite library, and the driver that really used LeanSQL spliced parameters into SQL text.
 - **Deliverables**: engine-native parameter binding (`?`, `?NNN`, `:name`); statement splitting; native module `_leansql`; `leansql.py` as a `sqlite3` drop-in; parser fixes for quoted names, PRAGMA schema prefixes and syntax errors.
@@ -164,10 +168,9 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 
 ## 4. Open Gaps After Phase 6
 
-### Gap 9: Query-Side Correctness
-- `SELECT rowid` returns NULL, and views are persisted but cannot be queried (`no such table`).
-- `BEFORE` triggers are stored but never fired. `ALTER TABLE RENAME COLUMN` does not rewrite dependent views or triggers.
-- **Priority**: **High**.
+### Gap 9: Query-Side Correctness — **Resolved in Phase 8** ([phase_8_walkthrough.md](stages/phase_8_walkthrough.md))
+- `rowid`/`oid`/`_rowid_`, queryable views, scoped CTEs (they previously leaked into the file), and per-row BEFORE/AFTER triggers with OLD/NEW, WHEN and UPDATE OF. RENAME COLUMN reaches views and triggers.
+- Still open: `RAISE()` in triggers, `INSTEAD OF` triggers / writable views, and exact name resolution when renaming columns.
 
 ### Gap 10: Python Layer Runs Against Real SQLite — **Resolved in Phase 7** ([phase_7_walkthrough.md](stages/phase_7_walkthrough.md))
 - `leansql.py` is now a single `sqlite3`-compatible driver over the native module `_leansql.so`, with no system-SQLite fallback. Parameters are bound by the engine, and Suite 34 compares its behaviour with `sqlite3` and runs SQLAlchemy ORM CRUD.
@@ -186,6 +189,6 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 ## 5. Verification & Quality Metrics
 
 - **Pure-Mojo Ratio**: **100% Pure Mojo** (Zero C dependencies or runtime fallbacks).
-- **Master Test Runner**: **33 Mojo Test Suites** spanning **507 / 507 Test Assertions Passing** with **0 compiler warnings**; Suite 33 verifies LeanSQL-written files with the reference SQLite library (`PRAGMA integrity_check`).
+- **Master Test Runner**: **34 Mojo Test Suites** spanning **529 / 529 Test Assertions Passing** with **0 compiler warnings**; Suite 33 verifies LeanSQL-written files with the reference SQLite library (`PRAGMA integrity_check`).
 - **Python**: `bash tests/run_tests.sh` builds `_leansql.so` and runs the DB-API tests; Suite 34 runs differential scenarios against `sqlite3` plus SQLAlchemy ORM CRUD.
 - **Supported Platforms**: Native Linux (`x86_64`, `aarch64`), Windows WSL, and Python DB-API bindings.

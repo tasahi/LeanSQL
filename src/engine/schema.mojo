@@ -319,15 +319,19 @@ struct SchemaCatalog(ImplicitlyCopyable, Copyable, Movable):
         self.tables.append(table)
 
     def find_table(self, name: String) -> Optional[TableDef]:
-        for i in range(len(self.tables)):
-            if nocase_compare(self.tables[i].name, name) == 0:
-                return Optional(self.tables[i].copy())
+        var i = self.find_table_index(name)
+        if i >= 0:
+            return Optional(self.tables[i].copy())
         return None
 
     def find_table_index(self, name: String) -> Int:
-        for i in range(len(self.tables)):
+        """ Searches newest-first, so a query's CTE (appended while the query runs) shadows a
+        schema table of the same name, as in SQLite."""
+        var i = len(self.tables) - 1
+        while i >= 0:
             if nocase_compare(self.tables[i].name, name) == 0:
                 return i
+            i -= 1
         return -1
 
     def drop_table(mut self, name: String) -> Bool:

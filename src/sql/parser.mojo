@@ -723,21 +723,25 @@ struct CreateViewStmt(ImplicitlyCopyable, Copyable, Movable):
     var view_name: String
     var select_stmt: List[SelectStmt]
     var if_not_exists: Bool
+    var column_names: List[String]  # optional CREATE VIEW v(a, b) column list
 
     def __init__(out self, view_name: String):
         self.view_name = view_name
         self.select_stmt = List[SelectStmt]()
         self.if_not_exists = False
+        self.column_names = List[String]()
 
     def __init__(out self, *, copy: Self):
         self.view_name = copy.view_name
         self.select_stmt = copy.select_stmt.copy()
         self.if_not_exists = copy.if_not_exists
+        self.column_names = copy.column_names.copy()
 
     def __init__(out self, *, deinit move: Self):
         self.view_name = move.view_name^
         self.select_stmt = move.select_stmt^
         self.if_not_exists = move.if_not_exists
+        self.column_names = move.column_names^
 
     def __deinit__(deinit self):
         pass
@@ -2363,8 +2367,10 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
             pos += 1
             var if_not_exists = _skip_if_not_exists(tokens, pos)
             var v_name = _parse_object_name(tokens, pos)
+            var v_cols = List[String]()
             if pos < len(tokens) and tokens[pos].token_type == TK_LP:
-                _skip_balanced(tokens, pos)  # optional column-name list
+                var v_colls = List[String]()
+                _parse_indexed_names(tokens, pos, v_cols, v_colls)  # optional column-name list
             if pos < len(tokens) and tokens[pos].token_type == TK_AS:
                 pos += 1
             else:
@@ -2376,6 +2382,7 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
             var res_stmt = ASTStatement(STMT_CREATE_VIEW)
             var cv = CreateViewStmt(v_name)
             cv.if_not_exists = if_not_exists
+            cv.column_names = v_cols^
             if len(sub_ast.select_stmt) > 0:
                 cv.select_stmt.append(sub_ast.select_stmt[0].copy())
             res_stmt.create_view_stmt.append(cv^)
@@ -2392,39 +2399,58 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
             elif pos < len(tokens) and tokens[pos].token_type == TK_AFTER:
                 timing = TRIGGER_AFTER
                 pos += 1
-            var ev_type = TRIGGER_EVENT_INSERT
+            elif _is_word(tokens, pos, "INSTEAD"):
+                raise Error("INSTEAD OF triggers are not supported")
+            var ev_type: Int
             if pos < len(tokens) and tokens[pos].token_type == TK_INSERT:
                 ev_type = TRIGGER_EVENT_INSERT
                 pos += 1
             elif pos < len(tokens) and tokens[pos].token_type == TK_UPDATE:
                 ev_type = TRIGGER_EVENT_UPDATE
                 pos += 1
+                if _is_word(tokens, pos, "OF"):  # UPDATE OF col, ...
+                    pos += 1
+                    while pos < len(tokens) and _is_name_token(tokens[pos]):
+                        pos += 1
+                        if pos < len(tokens) and tokens[pos].token_type == TK_COMMA:
+                            pos += 1
+                        else:
+                            break
             elif pos < len(tokens) and tokens[pos].token_type == TK_DELETE:
                 ev_type = TRIGGER_EVENT_DELETE
                 pos += 1
-            if pos < len(tokens) and tokens[pos].token_type == TK_ON:
-                pos += 1
-            var target_tbl = String()
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                target_tbl = tokens[pos].text
-                pos += 1
+            else:
+                raise _syntax_error(tokens, pos)
+            if pos >= len(tokens) or tokens[pos].token_type != TK_ON:
+                raise _syntax_error(tokens, pos)
+            pos += 1
+            var target_tbl = _parse_object_name(tokens, pos)
             if pos < len(tokens) and tokens[pos].token_type == TK_FOR:
                 pos += 1
                 if pos < len(tokens) and tokens[pos].token_type == TK_EACH:
                     pos += 1
                 if pos < len(tokens) and tokens[pos].token_type == TK_ROW:
                     pos += 1
-            if pos < len(tokens) and tokens[pos].token_type == TK_BEGIN:
+            if pos < len(tokens) and tokens[pos].token_type == TK_WHEN:
                 pos += 1
+                while pos < len(tokens) and tokens[pos].token_type != TK_BEGIN and tokens[pos].token_type != TK_EOF:
+                    pos += 1
+            if pos >= len(tokens) or tokens[pos].token_type != TK_BEGIN:
+                raise _syntax_error(tokens, pos)
+            pos += 1
+            # The body runs from the statements' own source text (see Connection._fire_triggers);
+            # action_sql is kept as a readable summary.
             var action_str = String()
-            while pos < len(tokens) and tokens[pos].token_type != TK_END and tokens[pos].token_type != TK_EOF:
-                var t_text = tokens[pos].text
-                if tokens[pos].token_type == TK_STRING:
-                    t_text = "'" + t_text + "'"
-                if action_str != "" and t_text != "." and t_text != "," and t_text != ";" and t_text != ")" and not (len(action_str.as_bytes()) > 0 and action_str.as_bytes()[len(action_str.as_bytes()) - 1] == 46):
+            var last_end = -1
+            while pos < len(tokens) and tokens[pos].token_type != TK_EOF:
+                if tokens[pos].token_type == TK_END:
+                    last_end = pos
+                if action_str != "":
                     action_str += " "
-                action_str += t_text
+                action_str += tokens[pos].text
                 pos += 1
+            if last_end < 0:
+                raise Error("incomplete input: CREATE TRIGGER without END")
             var res_stmt = ASTStatement(STMT_CREATE_TRIGGER)
             res_stmt.create_trigger_stmt.append(CreateTriggerStmt(trg_name, timing, ev_type, target_tbl, action_str, if_not_exists))
             return res_stmt^

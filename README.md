@@ -17,7 +17,7 @@ It provides complete compatibility with standard SQLite 3 semantics while integr
 - **Python DB-API 2.0 Drop-In**: Connect and query directly from Python using `import leansql as sqlite3` (behaviour tested side by side against the standard `sqlite3` module; works with SQLAlchemy).
 - **Composite & Binary Data Extensions**: Built-in pure Mojo implementations of **SQLite JSONB**, **MessagePack** (`sqlite-msgpack`), **Protocol Buffers** (`sqlite_protobuf`), and **SpatiaLite / OGC Geometry** (WKB 2D Points).
 - **Virtual Tables & Extension Interface**: Full support for `CREATE VIRTUAL TABLE ... USING`, user-defined custom scalar function registration (`conn.register_function`), and dynamic library loading (`conn.load_extension`).
-- **Test Coverage**: **33 Mojo test suites (507 assertions)**, with LeanSQL-written files verified by the reference SQLite library, plus Python DB-API tests that compare `leansql` with `sqlite3` (`bash tests/run_tests.sh`).
+- **Test Coverage**: **34 Mojo test suites (529 assertions)**, with LeanSQL-written files verified by the reference SQLite library, plus Python DB-API tests that compare `leansql` with `sqlite3` (`bash tests/run_tests.sh`).
 
 ---
 

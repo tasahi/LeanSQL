@@ -104,6 +104,17 @@ def eval_expr_row( expr: Expr, row: Row, col_names: List[String],
                     return eval_expr_row(alias_exprs[a], row, col_names, alias_names, alias_exprs, fn_registry)
         if expr.op == "dq":
             return Value.of_text(name)  # "..." with no matching column is a string literal
+        # oid / _rowid_ are aliases of rowid unless a real column has that name (checked above)
+        var lname = name.lower()
+        var qual = String()
+        var bare = lname
+        var dot = lname.find(".")
+        if dot >= 0:
+            qual = String(name[byte=0:dot + 1])
+            bare = String(lname[byte=dot + 1:])
+        if bare == "oid" or bare == "_rowid_":
+            var alias_expr = Expr.column(qual + "rowid")
+            return eval_expr_row(alias_expr, row, col_names, alias_names, alias_exprs, fn_registry)
         return Value.of_null()
 
     elif k == EXPR_STAR:

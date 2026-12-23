@@ -12,7 +12,7 @@ cd "$SCRIPT_DIR"
 
 cleanup() {
     rm -f "CREATE "* "INSERT "* "DELETE "* "UPDATE "* "SELECT "* "DROP "* suite13_persist.db test_driver_suite.db test_mem.db leansql_py_test.db
-    rm -f suite29_multipage.db* suite30_concurrency.db* suite32_simop.db* suite33_*
+    rm -f suite29_multipage.db* suite30_concurrency.db* suite32_simop.db* suite33_* suite35_*
 }
 trap cleanup EXIT
 
