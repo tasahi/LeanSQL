@@ -16,7 +16,7 @@ status: active
 
 # LeanSQL Pure-Mojo: Architectural Parity, Gap Analysis, and Future Roadmap
 
-This document provides a comprehensive technical comparison between the **100% Pure-Mojo LeanSQL Implementation** and the canonical C SQLite codebase (`sqlite3.c`, `sqlite3.h`) / LeanSQL extensions ecosystem (`C:\Documents\Programming\sqlite`).
+This document provides a comprehensive technical comparison between the **100% Pure-Mojo LeanSQL Implementation** and the canonical C SQLite codebase (`sqlite3.c`, `sqlite3.h`) / LeanSQL extensions ecosystem (`sqlite`).
 
 ---
 
@@ -26,15 +26,15 @@ The LeanSQL pure-Mojo database engine currently delivers 100% functional impleme
 
 ```
 +---------------------------------------------------------------------------------------------------+
-|                                LeanSQL: Pure-Mojo Engine Architecture                               |
+|                                LeanSQL: Pure-Mojo Engine Architecture                             |
 +---------------------------------------------------------------------------------------------------+
-|  Python DB-API (leansql_driver.py)  |  Interactive CLI (leansql.mojo)  |  C-ABI (include/leansql.h)  |
+|  Python DB-API (leansql_driver.py) |  Interactive CLI (leansql.mojo) | C-ABI (include/leansql.h)  |
 +---------------------------------------------------------------------------------------------------+
 |  SQL Parser & Lexer (parser.mojo)  |  Query Optimizer (optimizer)    |  VDBE VM (vdbe.mojo)       |
 +---------------------------------------------------------------------------------------------------+
 |  B-Tree & Cursors (btree.mojo)     |  ACID Pager & Journal (pager)   |  VFS Disk & Memory (vfs)   |
 +---------------------------------------------------------------------------------------------------+
-|  LeanSQL Extensions: FTS / BM25 (fts) | SIMD Vector Search (vector)   | Math & Crypto (crypto)     |
+|  LeanSQL Extensions: FTS / BM25 (fts) | SIMD Vector Search (vector)  | Math & Crypto (crypto)     |
 +---------------------------------------------------------------------------------------------------+
 ```
 
@@ -110,7 +110,7 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 
 ## 3. Suggested Implementation Plan (Roadmap to Full Production SQLite Parity)
 
-### Phase 1: First-Class `SQLITE_BLOB` & `X'...'` Hex Literals
+### Phase 1: First-Class `SQLITE_BLOB` & `X'...'` Hex Literals (**Completed** — see [phase_1_and_2_walkthrough.md](../../../Lean_proy/LeanSQL/docs/stages/phase_1_and_2_walkthrough.md))
 - **Targets**: `src/engine/row.mojo`, `src/storage/record.mojo`, `src/storage/serial.mojo`, `src/sql/tokenizer.mojo`, `src/interop/c_api.mojo`, `src/interop/py_export.mojo`, `leansql.py`
 - **Deliverables**:
   - Add `blob_val: List[UInt8]` and `Value.of_blob(...)` (`SQLITE_BLOB`) to `Value`.
@@ -118,7 +118,7 @@ The following represents edge cases, optional concurrency modes, and advanced pl
   - Implement `sqlite3_column_blob`, `sqlite3_column_bytes`, and `sqlite3_bind_blob` in `c_api.mojo` and `bytes` marshaling in `py_export.mojo` / `leansql.py`.
 - **Verification**: Unit tests for `INSERT`/`SELECT` of binary payloads (e.g. 218-byte `VisualParams` and multi-KB PNG/J2C blobs) round-tripping without hex workarounds.
 
-### Phase 2: Multi-Page B-Tree & Overflow Page Persistence
+### Phase 2: Multi-Page B-Tree & Overflow Page Persistence (**Completed** — see [phase_1_and_2_walkthrough.md](../../../Lean_proy/LeanSQL/docs/stages/phase_1_and_2_walkthrough.md))
 - **Targets**: `src/storage/btree.mojo`, `src/storage/btree_cell.mojo`, `src/vfs/pager.mojo`, `src/engine/connection.mojo`
 - **Deliverables**:
   - Implement interior B-tree page traversal and page splitting in `btree.mojo` / `connection.mojo` so tables are not limited to a single 4 KB leaf page.
@@ -153,5 +153,5 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 ## 4. Verification & Quality Metrics
 
 - **Pure-Mojo Ratio**: **100% Pure Mojo** (Zero C dependencies or runtime fallbacks).
-- **Master Test Runner**: **24 Test Suites** spanning **340 / 340 Test Assertions Passing (100% Success)**.
+- **Master Test Runner**: **29 Test Suites** spanning **436 / 436 Test Assertions Passing (100% Success)**.
 - **Supported Platforms**: Native Linux (`x86_64`, `aarch64`), Windows WSL, and Python DB-API bindings.

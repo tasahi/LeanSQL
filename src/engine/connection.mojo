@@ -12,7 +12,12 @@ from src.engine.schema import SchemaCatalog, TableDef, IndexDef, ColumnDef
 from src.storage.btree import MemBTree, BTreeCursor
 from src.storage.record import encode_record, decode_record
 from src.storage.page_header import DbHeader, SQLITE_FILE_HEADER_MAGIC
-from src.storage.btree_cell import TableLeafCell
+from src.storage.btree_cell import (
+    TableLeafCell,
+    TableInteriorCell,
+    decode_table_leaf_cell_with_overflow,
+    encode_table_leaf_cell_with_overflow,
+)
 from src.sql.tokenizer import tokenize_sql, Token, TK_EOF
 from src.sql.parser import (
     parse_sql,
@@ -285,6 +290,255 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         var ptr = Pointer(to=self)
         return Cursor(Int(ptr))
 
+    def _read_table_btree_cells( self,
+            buf: List[UInt8],
+            page_size: Int,
+            usable_size: Int,
+            pgno: Int,
+            mut out_cells: List[TableLeafCell],
+        ):
+        """ Recursively reads all TableLeafCells from a multi-level Table B-Tree."""
+        if pgno < 1:
+            return
+        var page_offset = (pgno - 1) * page_size
+        var hdr_offset = 100 if pgno == 1 else 0
+        if page_offset + hdr_offset + 8 > len(buf):
+            return
+
+        var page_type = buf[page_offset + hdr_offset]
+        var cell_count = (Int(buf[page_offset + hdr_offset + 3]) << 8) | Int(buf[page_offset + hdr_offset + 4])
+
+        if page_type == 0x0D:
+            var ptr_base = page_offset + hdr_offset + 8
+            for i in range(cell_count):
+                var ptr_off = ptr_base + i * 2
+                if ptr_off + 1 < len(buf):
+                    var cell_ptr = (Int(buf[ptr_off]) << 8) | Int(buf[ptr_off + 1])
+                    var abs_ptr = page_offset + cell_ptr
+                    if abs_ptr < len(buf):
+                        var cell = decode_table_leaf_cell_with_overflow(
+                            buf, abs_ptr, page_size, usable_size
+                        )
+                        out_cells.append(cell^)
+        elif page_type == 0x05:
+            if page_offset + hdr_offset + 12 > len(buf):
+                return
+            var ptr_base = page_offset + hdr_offset + 12
+            for i in range(cell_count):
+                var ptr_off = ptr_base + i * 2
+                if ptr_off + 1 < len(buf):
+                    var cell_ptr = (Int(buf[ptr_off]) << 8) | Int(buf[ptr_off + 1])
+                    var abs_ptr = page_offset + cell_ptr
+                    if abs_ptr + 4 <= len(buf):
+                        var left_child = (
+                            (Int(buf[abs_ptr]) << 24)
+                            | (Int(buf[abs_ptr + 1]) << 16)
+                            | (Int(buf[abs_ptr + 2]) << 8)
+                            | Int(buf[abs_ptr + 3])
+                        )
+                        self._read_table_btree_cells(
+                            buf, page_size, usable_size, left_child, out_cells
+                        )
+            var right_child = (
+                (Int(buf[page_offset + hdr_offset + 8]) << 24)
+                | (Int(buf[page_offset + hdr_offset + 9]) << 16)
+                | (Int(buf[page_offset + hdr_offset + 10]) << 8)
+                | Int(buf[page_offset + hdr_offset + 11])
+            )
+            self._read_table_btree_cells(
+                buf, page_size, usable_size, right_child, out_cells
+            )
+
+    def _write_leaf_page( self,
+            mut page: List[UInt8],
+            page_size: Int,
+            hdr_offset: Int,
+            encoded_cells: List[List[UInt8]],
+            start_idx: Int,
+            end_idx: Int,
+        ):
+        """ Packs a slice of encoded leaf cells into `page` at `hdr_offset`."""
+        var count = end_idx - start_idx
+        var content_offset = page_size
+        var ptrs = List[Int](capacity=count)
+        for i in range(start_idx, end_idx):
+            var c_len = len(encoded_cells[i])
+            content_offset -= c_len
+            ptrs.append(content_offset)
+            for b in range(c_len):
+                page[content_offset + b] = encoded_cells[i][b]
+
+        page[hdr_offset] = 0x0D
+        page[hdr_offset + 1] = 0x00
+        page[hdr_offset + 2] = 0x00
+        page[hdr_offset + 3] = UInt8((count >> 8) & 0xFF)
+        page[hdr_offset + 4] = UInt8(count & 0xFF)
+        page[hdr_offset + 5] = UInt8((content_offset >> 8) & 0xFF)
+        page[hdr_offset + 6] = UInt8(content_offset & 0xFF)
+        page[hdr_offset + 7] = 0x00
+        for i in range(count):
+            var ptr = ptrs[i]
+            page[hdr_offset + 8 + i * 2] = UInt8((ptr >> 8) & 0xFF)
+            page[hdr_offset + 8 + i * 2 + 1] = UInt8(ptr & 0xFF)
+
+    def _write_interior_page( self,
+            mut page: List[UInt8],
+            page_size: Int,
+            hdr_offset: Int,
+            encoded_cells: List[List[UInt8]],
+            start_idx: Int,
+            end_idx: Int,
+            right_child_pgno: Int,
+        ):
+        """ Packs a slice of encoded interior cells and right_child_pgno into `page`."""
+        var count = end_idx - start_idx
+        var content_offset = page_size
+        var ptrs = List[Int](capacity=count)
+        for i in range(start_idx, end_idx):
+            var c_len = len(encoded_cells[i])
+            content_offset -= c_len
+            ptrs.append(content_offset)
+            for b in range(c_len):
+                page[content_offset + b] = encoded_cells[i][b]
+
+        page[hdr_offset] = 0x05
+        page[hdr_offset + 1] = 0x00
+        page[hdr_offset + 2] = 0x00
+        page[hdr_offset + 3] = UInt8((count >> 8) & 0xFF)
+        page[hdr_offset + 4] = UInt8(count & 0xFF)
+        page[hdr_offset + 5] = UInt8((content_offset >> 8) & 0xFF)
+        page[hdr_offset + 6] = UInt8(content_offset & 0xFF)
+        page[hdr_offset + 7] = 0x00
+        page[hdr_offset + 8] = UInt8((right_child_pgno >> 24) & 0xFF)
+        page[hdr_offset + 9] = UInt8((right_child_pgno >> 16) & 0xFF)
+        page[hdr_offset + 10] = UInt8((right_child_pgno >> 8) & 0xFF)
+        page[hdr_offset + 11] = UInt8(right_child_pgno & 0xFF)
+        for i in range(count):
+            var ptr = ptrs[i]
+            page[hdr_offset + 12 + i * 2] = UInt8((ptr >> 8) & 0xFF)
+            page[hdr_offset + 12 + i * 2 + 1] = UInt8(ptr & 0xFF)
+
+    def _write_table_btree( self,
+            mut pages: List[List[UInt8]],
+            page_size: Int,
+            usable_size: Int,
+            cells: List[TableLeafCell],
+            target_root_pgno: Int,
+        ) -> Int:
+        """ Writes a Table B-Tree (with overflow & interior splits) into `pages` and returns root pgno."""
+        var n_cells = len(cells)
+        var encoded_cells = List[List[UInt8]](capacity=n_cells)
+        for i in range(n_cells):
+            encoded_cells.append(
+                encode_table_leaf_cell_with_overflow(
+                    cells[i].rowid, cells[i].payload, page_size, usable_size, pages
+                )
+            )
+
+        # Check if all cells fit on a single leaf page at target_root_pgno
+        var root_hdr_off = 100 if target_root_pgno == 1 else 0
+        var total_single_bytes = root_hdr_off + 8 + n_cells * 2
+        for i in range(n_cells):
+            total_single_bytes += len(encoded_cells[i])
+
+        if total_single_bytes <= page_size:
+            var root_pgno = target_root_pgno
+            if root_pgno == 0:
+                var new_p = List[UInt8](capacity=page_size)
+                for _ in range(page_size):
+                    new_p.append(0)
+                pages.append(new_p^)
+                root_pgno = len(pages)
+            self._write_leaf_page(
+                pages[root_pgno - 1], page_size, root_hdr_off, encoded_cells, 0, n_cells
+            )
+            return root_pgno
+
+        # Multi-page split: pack into leaf pages (hdr_offset = 0)
+        var child_pgnos = List[Int]()
+        var child_max_rowids = List[Int64]()
+        var idx = 0
+        while idx < n_cells:
+            var start = idx
+            var used = 8
+            while idx < n_cells:
+                var needed = 2 + len(encoded_cells[idx])
+                if idx > start and used + needed > page_size:
+                    break
+                used += needed
+                idx += 1
+            var leaf_p = List[UInt8](capacity=page_size)
+            for _ in range(page_size):
+                leaf_p.append(0)
+            self._write_leaf_page(leaf_p, page_size, 0, encoded_cells, start, idx)
+            pages.append(leaf_p^)
+            child_pgnos.append(len(pages))
+            child_max_rowids.append(cells[idx - 1].rowid)
+
+        # Build interior levels bottom-up until 1 root page remains
+        while len(child_pgnos) > 1:
+            var n_children = len(child_pgnos)
+            var int_cells = List[List[UInt8]](capacity=n_children - 1)
+            for i in range(n_children - 1):
+                var ic = TableInteriorCell(UInt32(child_pgnos[i]), child_max_rowids[i])
+                int_cells.append(ic.encode())
+
+            # Check if all interior cells fit in a single root page
+            var root_int_bytes = root_hdr_off + 12 + (n_children - 1) * 2
+            for i in range(len(int_cells)):
+                root_int_bytes += len(int_cells[i])
+
+            if root_int_bytes <= page_size:
+                var root_pgno = target_root_pgno
+                if root_pgno == 0:
+                    var new_p = List[UInt8](capacity=page_size)
+                    for _ in range(page_size):
+                        new_p.append(0)
+                    pages.append(new_p^)
+                    root_pgno = len(pages)
+                self._write_interior_page(
+                    pages[root_pgno - 1],
+                    page_size,
+                    root_hdr_off,
+                    int_cells,
+                    0,
+                    n_children - 1,
+                    child_pgnos[n_children - 1],
+                )
+                return root_pgno
+
+            # Split interior level into multiple interior pages
+            var next_pgnos = List[Int]()
+            var next_max_rowids = List[Int64]()
+            var i_idx = 0
+            while i_idx < n_children:
+                var start = i_idx
+                var used = 12
+                # At least 1 child becomes right_child; cells are for start..end-1
+                while i_idx < n_children - 1:
+                    var needed = 2 + len(int_cells[i_idx])
+                    if i_idx > start and used + needed > page_size:
+                        break
+                    used += needed
+                    i_idx += 1
+                var right_c = child_pgnos[i_idx]
+                var max_r = child_max_rowids[i_idx]
+                var int_p = List[UInt8](capacity=page_size)
+                for _ in range(page_size):
+                    int_p.append(0)
+                self._write_interior_page(
+                    int_p, page_size, 0, int_cells, start, i_idx, right_c
+                )
+                pages.append(int_p^)
+                next_pgnos.append(len(pages))
+                next_max_rowids.append(max_r)
+                i_idx += 1
+
+            child_pgnos = next_pgnos^
+            child_max_rowids = next_max_rowids^
+
+        return child_pgnos[0]
+
     def _save_to_disk(self) raises:
         """ Persists schema and all B-tree table records to disk in standard SQLite 3 binary page format."""
         if (
@@ -302,124 +556,61 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         var f = vfs.open_disk(self.database, read_only=False, create=True)
 
         var page_size = 4096
+        var usable_size = page_size
         var n_tables = len(self.schema.tables)
-        var total_pages = 1 + n_tables
 
-        # --- Build Page 1 (100-byte Database Header + sqlite_master B-Tree Page) ---
-        var page1 = List[UInt8]()
+        var pages = List[List[UInt8]]()
+        # Reserve Page 1 (index 0)
+        var page1 = List[UInt8](capacity=page_size)
         for _ in range(page_size):
             page1.append(0)
+        pages.append(page1^)
 
-        # 1. 100-byte Database Header
+        # --- Write User Tables (multi-page B-trees + overflow pages) ---
+        var root_pages = List[Int](capacity=n_tables)
+        for t in range(n_tables):
+            var tbl = self.schema.tables[t]
+            var btree_idx = tbl.btree_idx
+            var row_cells = List[TableLeafCell]()
+            if btree_idx >= 0 and btree_idx < len(self.tables):
+                var n_rows = self.tables[btree_idx].cell_count()
+                for r in range(n_rows):
+                    var cell = self.tables[btree_idx].get_cell(r)
+                    row_cells.append(TableLeafCell(cell.rowid, cell.payload))
+            var rp = self._write_table_btree(pages, page_size, usable_size, row_cells, 0)
+            root_pages.append(rp)
+
+        # --- Build sqlite_master cells on Page 1 ---
+        var master_cells = List[TableLeafCell]()
+        for t in range(n_tables):
+            var tbl = self.schema.tables[t]
+            var vals = List[Value]()
+            vals.append(Value.of_text("table"))
+            vals.append(Value.of_text(tbl.name))
+            vals.append(Value.of_text(tbl.name))
+            vals.append(Value.of_int(Int64(root_pages[t])))
+            vals.append(Value.of_text(tbl.to_sql()))
+            var rec = encode_record(vals)
+            master_cells.append(TableLeafCell(Int64(t + 1), rec))
+
+        _ = self._write_table_btree(pages, page_size, usable_size, master_cells, 1)
+
+        # --- Write 100-byte Database Header into Page 1 ---
         var db_hdr = DbHeader()
         db_hdr.page_size = UInt32(page_size)
-        db_hdr.db_size_pages = UInt32(total_pages)
+        db_hdr.db_size_pages = UInt32(len(pages))
         db_hdr.schema_cookie = 1
         db_hdr.schema_format = 4
         db_hdr.file_change_counter = 1
         db_hdr.version_valid_for = 1
         var hdr_bytes = db_hdr.encode()
         for i in range(100):
-            page1[i] = hdr_bytes[i]
+            pages[0][i] = hdr_bytes[i]
 
-        # 2. Build sqlite_master cells
-        # Columns in sqlite_master: type (TEXT), name (TEXT), tbl_name (TEXT), rootpage (INT), sql (TEXT)
-        var master_cells = List[List[UInt8]]()
-        for t in range(n_tables):
-            var tbl = self.schema.tables[t]
-            var rootpage = t + 2  # Table 0 -> Page 2, Table 1 -> Page 3, etc.
-            var vals = List[Value]()
-            vals.append(Value.of_text("table"))
-            vals.append(Value.of_text(tbl.name))
-            vals.append(Value.of_text(tbl.name))
-            vals.append(Value.of_int(Int64(rootpage)))
-            vals.append(Value.of_text(tbl.to_sql()))
-            var rec = encode_record(vals)
-            var cell = TableLeafCell(Int64(t + 1), rec)
-            master_cells.append(cell.encode())
-
-        # 3. Pack cells into Page 1 (offset 100..4095)
-        var p1_cell_count = len(master_cells)
-        var p1_content_offset = page_size
-        var p1_cell_ptrs = List[Int]()
-
-        for c_i in range(p1_cell_count):
-            var c_bytes = master_cells[c_i].copy()
-            var c_len = len(c_bytes)
-            p1_content_offset -= c_len
-            p1_cell_ptrs.append(p1_content_offset)
-            for b in range(c_len):
-                page1[p1_content_offset + b] = c_bytes[b]
-
-        # Write Page 1 B-Tree Page Header at offset 100
-        page1[100] = 0x0D  # Leaf Table Page
-        page1[101] = 0x00
-        page1[102] = 0x00  # First freeblock = 0
-        page1[103] = UInt8((p1_cell_count >> 8) & 0xFF)
-        page1[104] = UInt8(p1_cell_count & 0xFF)
-        page1[105] = UInt8((p1_content_offset >> 8) & 0xFF)
-        page1[106] = UInt8(p1_content_offset & 0xFF)
-        page1[107] = 0x00  # Fragmented free bytes
-
-        # Write Page 1 Cell Pointer Array (starting at offset 108)
-        for c_i in range(p1_cell_count):
-            var ptr = p1_cell_ptrs[c_i]
-            page1[108 + c_i * 2] = UInt8((ptr >> 8) & 0xFF)
-            page1[108 + c_i * 2 + 1] = UInt8(ptr & 0xFF)
-
-        # Write Page 1 to disk
-        _ = f.write(0, page_size, page1.unsafe_ptr())
-
-        # --- Build Pages 2..N (User Table B-Tree Pages) ---
-        for t in range(n_tables):
-            var tbl = self.schema.tables[t]
-            var btree_idx = tbl.btree_idx
-            var n_rows = 0
-            if btree_idx >= 0 and btree_idx < len(self.tables):
-                n_rows = self.tables[btree_idx].cell_count()
-
-            var user_cells = List[List[UInt8]]()
-            if btree_idx >= 0 and btree_idx < len(self.tables):
-                for r in range(n_rows):
-                    var cell = self.tables[btree_idx].get_cell(r)
-                    var t_cell = TableLeafCell(cell.rowid, cell.payload)
-                    user_cells.append(t_cell.encode())
-
-            var page_t = List[UInt8]()
-            for _ in range(page_size):
-                page_t.append(0)
-
-            var t_content_offset = page_size
-            var t_cell_ptrs = List[Int]()
-
-            for c_i in range(len(user_cells)):
-                var c_bytes = user_cells[c_i].copy()
-                var c_len = len(c_bytes)
-                t_content_offset -= c_len
-                t_cell_ptrs.append(t_content_offset)
-                for b in range(c_len):
-                    page_t[t_content_offset + b] = c_bytes[b]
-
-            # Write Leaf Table Page Header at offset 0 of page_t
-            var u_cell_count = len(user_cells)
-            page_t[0] = 0x0D  # Leaf Table Page
-            page_t[1] = 0x00
-            page_t[2] = 0x00  # First freeblock = 0
-            page_t[3] = UInt8((u_cell_count >> 8) & 0xFF)
-            page_t[4] = UInt8(u_cell_count & 0xFF)
-            page_t[5] = UInt8((t_content_offset >> 8) & 0xFF)
-            page_t[6] = UInt8(t_content_offset & 0xFF)
-            page_t[7] = 0x00  # Fragmented free bytes
-
-            # Write Cell Pointer Array (starting at offset 8)
-            for c_i in range(u_cell_count):
-                var ptr = t_cell_ptrs[c_i]
-                page_t[8 + c_i * 2] = UInt8((ptr >> 8) & 0xFF)
-                page_t[8 + c_i * 2 + 1] = UInt8(ptr & 0xFF)
-
-            # Write Page (t + 2) to disk at offset (t + 1) * 4096
-            var page_file_offset = Int64(t + 1) * Int64(page_size)
-            _ = f.write(page_file_offset, page_size, page_t.unsafe_ptr())
+        # --- Flush all pages to disk sequentially ---
+        for p_idx in range(len(pages)):
+            var page_file_offset = Int64(p_idx) * Int64(page_size)
+            _ = f.write(page_file_offset, page_size, pages[p_idx].unsafe_ptr())
 
         f.close()
 
@@ -462,58 +653,45 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 elif ps_raw > 0:
                     page_size = ps_raw
 
+            var reserved_space = Int(buf[20])
+            var usable_size = page_size - reserved_space
+
             self.schema = SchemaCatalog()
             self.tables = List[MemBTree]()
 
-            # Read Page 1 sqlite_master B-tree cells
-            if len(buf) >= 108:
-                var p1_cell_count = (Int(buf[103]) << 8) | Int(buf[104])
-                for c_i in range(p1_cell_count):
-                    var ptr_offset = 108 + c_i * 2
-                    if ptr_offset + 1 < len(buf):
-                        var cell_ptr = (Int(buf[ptr_offset]) << 8) | Int(buf[ptr_offset + 1])
-                        if cell_ptr < len(buf):
-                            var t_cell_res = TableLeafCell.decode(buf.unsafe_ptr().unsafe_offset(cell_ptr))
-                            var t_cell = t_cell_res[0].copy()
+            # Read Page 1 sqlite_master B-tree cells (supports interior + overflow)
+            var master_cells = List[TableLeafCell]()
+            self._read_table_btree_cells(buf, page_size, usable_size, 1, master_cells)
 
-                            # Unpack sqlite_master record
-                            var rec_vals = decode_record(t_cell.payload)
-                            if len(rec_vals) >= 5:
-                                var tbl_type = rec_vals[0].to_string()
-                                var rootpage = Int(rec_vals[3].to_int())
-                                var sql_ddl = rec_vals[4].to_string()
+            for c_i in range(len(master_cells)):
+                var rec_vals = decode_record(master_cells[c_i].payload)
+                if len(rec_vals) >= 5:
+                    var tbl_type = rec_vals[0].to_string()
+                    var rootpage = Int(rec_vals[3].to_int())
+                    var sql_ddl = rec_vals[4].to_string()
 
-                                if nocase_compare(tbl_type, "table") == 0:
-                                    var ast = parse_sql(tokenize_sql(sql_ddl))
-                                    if ast.stmt_type == STMT_CREATE_TABLE and len(ast.create_table_stmt) > 0:
-                                        var ct = ast.create_table_stmt[0].copy()
-                                        var btree_idx = len(self.tables)
-                                        self.tables.append(MemBTree())
-                                        var tbl_def = TableDef(ct.table_name, btree_idx)
-                                        for col_i in range(len(ct.columns)):
-                                            tbl_def.add_column(ct.columns[col_i])
+                    if nocase_compare(tbl_type, "table") == 0 and sql_ddl.byte_length() > 0 and rootpage > 0:
+                        var ast = parse_sql(tokenize_sql(sql_ddl))
+                        if ast.stmt_type == STMT_CREATE_TABLE and len(ast.create_table_stmt) > 0:
+                            var ct = ast.create_table_stmt[0].copy()
+                            var btree_idx = len(self.tables)
+                            self.tables.append(MemBTree())
+                            var tbl_def = TableDef(ct.table_name, btree_idx)
+                            for col_i in range(len(ct.columns)):
+                                tbl_def.add_column(ct.columns[col_i])
 
-                                        # Read user table page from rootpage
-                                        var page_offset = (rootpage - 1) * page_size
-                                        if page_offset + 8 <= len(buf):
-                                            var u_cell_count = (Int(buf[page_offset + 3]) << 8) | Int(buf[page_offset + 4])
-                                            var max_rid: Int64 = 0
-                                            for u_i in range(u_cell_count):
-                                                var u_ptr_off = page_offset + 8 + u_i * 2
-                                                if u_ptr_off + 1 < len(buf):
-                                                    var u_ptr = (Int(buf[u_ptr_off]) << 8) | Int(buf[u_ptr_off + 1])
-                                                    var abs_u_ptr = page_offset + u_ptr
-                                                    if abs_u_ptr < len(buf):
-                                                        var u_cell_res = TableLeafCell.decode(buf.unsafe_ptr().unsafe_offset(abs_u_ptr))
-                                                        var u_cell = u_cell_res[0].copy()
-
-                                                        if u_cell.rowid > max_rid:
-                                                            max_rid = u_cell.rowid
-                                                        self.tables[btree_idx].insert(u_cell.rowid, u_cell.payload)
-
-                                            tbl_def.auto_rowid = max_rid + 1
-
-                                        self.schema.add_table(tbl_def^)
+                            var table_cells = List[TableLeafCell]()
+                            self._read_table_btree_cells(
+                                buf, page_size, usable_size, rootpage, table_cells
+                            )
+                            var max_rid: Int64 = 0
+                            for u_i in range(len(table_cells)):
+                                var u_cell = table_cells[u_i].copy()
+                                if u_cell.rowid > max_rid:
+                                    max_rid = u_cell.rowid
+                                self.tables[btree_idx].insert(u_cell.rowid, u_cell.payload)
+                            tbl_def.auto_rowid = max_rid + 1
+                            self.schema.add_table(tbl_def^)
             return
 
     def _substitute_params(self, sql: String, params: List[Value]) -> String:
@@ -549,6 +727,148 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         var cur = self.cursor()
         cur.execute(sql)
         return cur^
+
+    def _execute_insert_internal(mut self, ins: InsertStmt) raises:
+        """ Executes an INSERT statement, including INSERT...SELECT, virtual tables, and AFTER INSERT triggers."""
+        var tbl_opt = self.schema.find_table(ins.table_name)
+        if not tbl_opt:
+            raise Error("no such table: " + ins.table_name)
+        var tbl_def = tbl_opt.value()
+        var btree_idx = tbl_def.btree_idx
+        var empty_row = Row(List[Value](), List[String]())
+        var pk_idx = tbl_def.primary_key_col_index()
+
+        # Check if INSERT INTO ... SELECT
+        if len(ins.select_stmt) > 0:
+            var sel_rows = List[Row]()
+            var sel_cols = List[String]()
+            self._execute_select_internal(ins.select_stmt[0].copy(), sel_rows, sel_cols)
+            var rows_inserted = 0
+            for r_idx in range(len(sel_rows)):
+                var s_row = sel_rows[r_idx]
+                var row_vals = List[Value]()
+                for c in range(len(tbl_def.columns)):
+                    if c < len(s_row):
+                        row_vals.append(s_row[c].copy())
+                    else:
+                        row_vals.append(Value.of_null())
+                var rowid = tbl_def.auto_rowid
+                tbl_def.auto_rowid += 1
+                if pk_idx >= 0 and pk_idx < len(row_vals):
+                    if row_vals[pk_idx].is_null():
+                        row_vals[pk_idx] = Value.of_int(rowid)
+                var payload = encode_record(row_vals)
+                self.tables[btree_idx].insert(rowid, payload)
+                rows_inserted += 1
+                self.last_rowid = rowid
+            self.change_count = rows_inserted
+            self.total_change_count += rows_inserted
+            self._save_to_disk()
+            return
+
+        var row_vals = List[Value]()
+        var explicit_rowid: Optional[Int64] = None
+
+        var fn_reg = Optional(self.fn_registry.copy())
+        if len(ins.columns) > 0:
+            for c in range(len(tbl_def.columns)):
+                var col_name = tbl_def.columns[c].name
+                var found_idx = -1
+                for k in range(len(ins.columns)):
+                    if nocase_compare(ins.columns[k], col_name) == 0:
+                        found_idx = k
+                        break
+                if found_idx >= 0 and found_idx < len(ins.values):
+                    var v = eval_expr_row(ins.values[found_idx], empty_row, List[String](), fn_registry=fn_reg)
+                    if c == pk_idx and not v.is_null():
+                        explicit_rowid = Optional(v.to_int())
+                    row_vals.append(v^)
+                elif tbl_def.columns[c].has_default:
+                    row_vals.append(tbl_def.columns[c].default_value.copy())
+                else:
+                    row_vals.append(Value.of_null())
+        else:
+            for v_idx in range(len(ins.values)):
+                var v = eval_expr_row(ins.values[v_idx], empty_row, List[String](), fn_registry=fn_reg)
+                if v_idx == pk_idx and not v.is_null():
+                    explicit_rowid = Optional(v.to_int())
+                row_vals.append(v^)
+
+        if tbl_def.is_virtual:
+            var mod_idx = -1
+            for i in range(len(self.vtab_modules)):
+                if nocase_compare(self.vtab_modules[i].module_name, tbl_def.virtual_module) == 0:
+                    mod_idx = i
+                    break
+            if mod_idx >= 0:
+                var rowid = self.vtab_modules[mod_idx].update_insert(ins.table_name, row_vals)
+                self.last_rowid = rowid
+                self.change_count = 1
+                self.total_change_count += 1
+                return
+            else:
+                raise Error("Virtual table module not found: " + tbl_def.virtual_module)
+
+        var rowid = tbl_def.auto_rowid
+        if explicit_rowid:
+            rowid = explicit_rowid.value()
+            if rowid >= tbl_def.auto_rowid:
+                tbl_def.auto_rowid = rowid + 1
+        else:
+            tbl_def.auto_rowid += 1
+
+        if pk_idx >= 0 and pk_idx < len(row_vals):
+            if row_vals[pk_idx].is_null():
+                row_vals[pk_idx] = Value.of_int(rowid)
+
+        var t_idx = self.schema.find_table_index(tbl_def.name)
+        if t_idx >= 0:
+            self.schema.tables[t_idx].auto_rowid = tbl_def.auto_rowid
+
+        var payload = encode_record(row_vals)
+        self.tables[btree_idx].insert(rowid, payload)
+        self.last_rowid = rowid
+        self.change_count = 1
+        self.total_change_count += 1
+        self._save_to_disk()
+
+        # Fire AFTER INSERT triggers
+        var trgs = self.schema.find_triggers_for_table(tbl_def.name, TRIGGER_AFTER, TRIGGER_EVENT_INSERT)
+        for t_i in range(len(trgs)):
+            var trg_sql = trgs[t_i].action_sql
+            if trg_sql != "":
+                # Substitute NEW.column references
+                for c in range(len(tbl_def.columns)):
+                    var col_name = tbl_def.columns[c].name
+                    var val_str = row_vals[c].to_string() if c < len(row_vals) else "NULL"
+                    if row_vals[c].type_tag == SQLITE_TEXT:
+                        val_str = "'" + row_vals[c].text_val + "'"
+                    # Replace NEW.col_name
+                    var target_tag = "NEW." + col_name
+                    # Simple replacement
+                    var new_sql = String()
+                    var sql_bytes = trg_sql.as_bytes()
+                    var tag_bytes = target_tag.as_bytes()
+                    var b_pos = 0
+                    while b_pos < len(sql_bytes):
+                        var matched = True
+                        if b_pos + len(tag_bytes) <= len(sql_bytes):
+                            for k in range(len(tag_bytes)):
+                                if sql_bytes[b_pos + k] != tag_bytes[k]:
+                                    matched = False
+                                    break
+                        else:
+                            matched = False
+                        if matched:
+                            new_sql += val_str
+                            b_pos += len(tag_bytes)
+                        else:
+                            new_sql += chr(Int(sql_bytes[b_pos]))
+                            b_pos += 1
+                    trg_sql = new_sql
+                var d_rows = List[Row]()
+                var d_cols = List[String]()
+                self._execute_internal(trg_sql, d_rows, d_cols)
 
     def _execute_internal(mut self, sql: String, mut out_rows: List[Row], mut out_cols: List[String]) raises:
         var tokens = tokenize_sql(sql)
@@ -618,146 +938,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
 
         # 5. INSERT
         elif st == STMT_INSERT:
-            var ins = ast.insert_stmt[0].copy()
-            var tbl_opt = self.schema.find_table(ins.table_name)
-            if not tbl_opt:
-                raise Error("no such table: " + ins.table_name)
-            var tbl_def = tbl_opt.value()
-            var btree_idx = tbl_def.btree_idx
-            var empty_row = Row(List[Value](), List[String]())
-            var pk_idx = tbl_def.primary_key_col_index()
-
-            # Check if INSERT INTO ... SELECT
-            if len(ins.select_stmt) > 0:
-                var sel_rows = List[Row]()
-                var sel_cols = List[String]()
-                self._execute_select_internal(ins.select_stmt[0].copy(), sel_rows, sel_cols)
-                var rows_inserted = 0
-                for r_idx in range(len(sel_rows)):
-                    var s_row = sel_rows[r_idx]
-                    var row_vals = List[Value]()
-                    for c in range(len(tbl_def.columns)):
-                        if c < len(s_row):
-                            row_vals.append(s_row[c].copy())
-                        else:
-                            row_vals.append(Value.of_null())
-                    var rowid = tbl_def.auto_rowid
-                    tbl_def.auto_rowid += 1
-                    if pk_idx >= 0 and pk_idx < len(row_vals):
-                        if row_vals[pk_idx].is_null():
-                            row_vals[pk_idx] = Value.of_int(rowid)
-                    var payload = encode_record(row_vals)
-                    self.tables[btree_idx].insert(rowid, payload)
-                    rows_inserted += 1
-                    self.last_rowid = rowid
-                self.change_count = rows_inserted
-                self.total_change_count += rows_inserted
-                self._save_to_disk()
-                return
-
-            var row_vals = List[Value]()
-            var explicit_rowid: Optional[Int64] = None
-
-            var fn_reg = Optional(self.fn_registry.copy())
-            if len(ins.columns) > 0:
-                for c in range(len(tbl_def.columns)):
-                    var col_name = tbl_def.columns[c].name
-                    var found_idx = -1
-                    for k in range(len(ins.columns)):
-                        if nocase_compare(ins.columns[k], col_name) == 0:
-                            found_idx = k
-                            break
-                    if found_idx >= 0 and found_idx < len(ins.values):
-                        var v = eval_expr_row(ins.values[found_idx], empty_row, List[String](), fn_registry=fn_reg)
-                        if c == pk_idx and not v.is_null():
-                            explicit_rowid = Optional(v.to_int())
-                        row_vals.append(v^)
-                    elif tbl_def.columns[c].has_default:
-                        row_vals.append(tbl_def.columns[c].default_value.copy())
-                    else:
-                        row_vals.append(Value.of_null())
-            else:
-                for v_idx in range(len(ins.values)):
-                    var v = eval_expr_row(ins.values[v_idx], empty_row, List[String](), fn_registry=fn_reg)
-                    if v_idx == pk_idx and not v.is_null():
-                        explicit_rowid = Optional(v.to_int())
-                    row_vals.append(v^)
-
-            if tbl_def.is_virtual:
-                var mod_idx = -1
-                for i in range(len(self.vtab_modules)):
-                    if nocase_compare(self.vtab_modules[i].module_name, tbl_def.virtual_module) == 0:
-                        mod_idx = i
-                        break
-                if mod_idx >= 0:
-                    var rowid = self.vtab_modules[mod_idx].update_insert(ins.table_name, row_vals)
-                    self.last_rowid = rowid
-                    self.change_count = 1
-                    self.total_change_count += 1
-                    return
-                else:
-                    raise Error("Virtual table module not found: " + tbl_def.virtual_module)
-
-            var rowid = tbl_def.auto_rowid
-            if explicit_rowid:
-                rowid = explicit_rowid.value()
-                if rowid >= tbl_def.auto_rowid:
-                    tbl_def.auto_rowid = rowid + 1
-            else:
-                tbl_def.auto_rowid += 1
-
-            if pk_idx >= 0 and pk_idx < len(row_vals):
-                if row_vals[pk_idx].is_null():
-                    row_vals[pk_idx] = Value.of_int(rowid)
-
-            var t_idx = self.schema.find_table_index(tbl_def.name)
-            if t_idx >= 0:
-                self.schema.tables[t_idx].auto_rowid = tbl_def.auto_rowid
-
-            var payload = encode_record(row_vals)
-            self.tables[btree_idx].insert(rowid, payload)
-            self.last_rowid = rowid
-            self.change_count = 1
-            self.total_change_count += 1
-            self._save_to_disk()
-
-            # Fire AFTER INSERT triggers
-            var trgs = self.schema.find_triggers_for_table(tbl_def.name, TRIGGER_AFTER, TRIGGER_EVENT_INSERT)
-            for t_i in range(len(trgs)):
-                var trg_sql = trgs[t_i].action_sql
-                if trg_sql != "":
-                    # Substitute NEW.column references
-                    for c in range(len(tbl_def.columns)):
-                        var col_name = tbl_def.columns[c].name
-                        var val_str = row_vals[c].to_string() if c < len(row_vals) else "NULL"
-                        if row_vals[c].type_tag == SQLITE_TEXT:
-                            val_str = "'" + row_vals[c].text_val + "'"
-                        # Replace NEW.col_name
-                        var target_tag = "NEW." + col_name
-                        # Simple replacement
-                        var new_sql = String()
-                        var sql_bytes = trg_sql.as_bytes()
-                        var tag_bytes = target_tag.as_bytes()
-                        var b_pos = 0
-                        while b_pos < len(sql_bytes):
-                            var matched = True
-                            if b_pos + len(tag_bytes) <= len(sql_bytes):
-                                for k in range(len(tag_bytes)):
-                                    if sql_bytes[b_pos + k] != tag_bytes[k]:
-                                        matched = False
-                                        break
-                            else:
-                                matched = False
-                            if matched:
-                                new_sql += val_str
-                                b_pos += len(tag_bytes)
-                            else:
-                                new_sql += chr(Int(sql_bytes[b_pos]))
-                                b_pos += 1
-                        trg_sql = new_sql
-                    var d_rows = List[Row]()
-                    var d_cols = List[String]()
-                    self._execute_internal(trg_sql, d_rows, d_cols)
+            self._execute_insert_internal(ast.insert_stmt[0].copy())
 
         # 6. UPDATE
         elif st == STMT_UPDATE:
