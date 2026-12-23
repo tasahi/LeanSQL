@@ -177,7 +177,7 @@ def decode_table_leaf_cell_with_overflow(
                     payload_bytes.append(buf[ov_off + 4 + i])
             ov_pgno = next_pgno
 
-    return TableLeafCell(Int64(p_rowid), payload_bytes^)
+    return TableLeafCell(Int64(p_rowid), payload_bytes)
 
 
 def encode_table_leaf_cell_with_overflow(

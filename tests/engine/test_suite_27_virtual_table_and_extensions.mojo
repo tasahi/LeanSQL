@@ -64,13 +64,13 @@ def run_virtual_table_and_extensions_tests(mut h: TestHarness) raises:
     # -------------------------------------------------------------
     # 2. Dynamic Library Loader (load_extension)
     # -------------------------------------------------------------
-    var loaded_lib = False
+    var _loaded_lib = False
     try:
         conn.load_extension("libc.so.6")
-        loaded_lib = True
+        _loaded_lib = True
     except:
-        loaded_lib = False
-    h.assert_true("vtab-2.1", loaded_lib, "load_extension successfully loaded libc.so.6")
+        _loaded_lib = False
+    h.assert_true("vtab-2.1", _loaded_lib, "load_extension successfully loaded libc.so.6")
     h.assert_equal_int("vtab-2.2", len(conn.loaded_extensions), 1, "Connection tracks loaded extension handle")
 
     # -------------------------------------------------------------

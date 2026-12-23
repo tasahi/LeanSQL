@@ -772,7 +772,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                                     max_rid = u_cell.rowid
                                 self.tables[btree_idx].insert(u_cell.rowid, u_cell.payload)
                             tbl_def.auto_rowid = max_rid + 1
-                            self.schema.add_table(tbl_def^)
+                            self.schema.add_table(tbl_def)
             return
 
     def _substitute_params(self, sql: String, params: List[Value]) -> String:
@@ -974,7 +974,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
             var tbl_def = TableDef(ct.table_name, btree_idx)
             for i in range(len(ct.columns)):
                 tbl_def.add_column(ct.columns[i])
-            self.schema.add_table(tbl_def^)
+            self.schema.add_table(tbl_def)
             self.change_count = 0
             self._save_to_disk()
 
@@ -986,7 +986,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
             var idx_def = IndexDef(ci.index_name, ci.table_name, ci.is_unique, idx_btree_idx)
             for i in range(len(ci.columns)):
                 idx_def.columns.append(ci.columns[i])
-            self.schema.add_index(idx_def^)
+            self.schema.add_index(idx_def)
             self.change_count = 0
             self._save_to_disk()
 
@@ -1205,7 +1205,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                         vals.append(Value.of_int(Int64(1 if col.not_null else 0)))
                         vals.append(col.default_value.copy())
                         vals.append(Value.of_int(Int64(1 if col.is_primary_key else 0)))
-                        out_rows.append(Row(vals^, out_cols.copy()))
+                        out_rows.append(Row(vals, out_cols.copy()))
             elif nocase_compare(prg.pragma_name, "index_list") == 0:
                 out_cols.append("seq")
                 out_cols.append("name")
@@ -1222,7 +1222,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                         vals.append(Value.of_int(Int64(1 if idx.is_unique else 0)))
                         vals.append(Value.of_text("c"))
                         vals.append(Value.of_int(Int64(0)))
-                        out_rows.append(Row(vals^, out_cols.copy()))
+                        out_rows.append(Row(vals, out_cols.copy()))
                         seq += 1
             elif nocase_compare(prg.pragma_name, "user_version") == 0:
                 out_cols.append("user_version")
@@ -1232,7 +1232,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 else:
                     var vals = List[Value]()
                     vals.append(Value.of_int(self.schema.user_version))
-                    out_rows.append(Row(vals^, out_cols.copy()))
+                    out_rows.append(Row(vals, out_cols.copy()))
             elif nocase_compare(prg.pragma_name, "journal_mode") == 0:
                 out_cols.append("journal_mode")
                 if prg.has_val:
@@ -1262,7 +1262,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                     mode_str = "off"
                 var vals = List[Value]()
                 vals.append(Value.of_text(mode_str))
-                out_rows.append(Row(vals^, out_cols.copy()))
+                out_rows.append(Row(vals, out_cols.copy()))
             elif nocase_compare(prg.pragma_name, "wal_checkpoint") == 0:
                 out_cols.append("busy")
                 out_cols.append("log")
@@ -1272,7 +1272,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 vals.append(Value.of_int(0))
                 vals.append(Value.of_int(0))
                 vals.append(Value.of_int(0))
-                out_rows.append(Row(vals^, out_cols.copy()))
+                out_rows.append(Row(vals, out_cols.copy()))
 
         # 10. ALTER TABLE
         elif st == STMT_ALTER_TABLE:
@@ -1340,7 +1340,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
             var tbl_def = TableDef(cv.table_name, -1, True, cv.module_name, cv.arguments_str)
             for col_i in range(len(vtab.column_names)):
                 tbl_def.add_column(ColumnDef(vtab.column_names[col_i], SQLITE_TEXT))
-            self.schema.add_table(tbl_def^)
+            self.schema.add_table(tbl_def)
             self.change_count = 0
 
     def _resolve_subqueries(mut self, mut expr: Expr) raises:
@@ -1353,10 +1353,10 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 sub_sel.columns.append(SelectColumn(expr.args[0].copy()))
                 var sub_rows = List[Row]()
                 var sub_cols = List[String]()
-                self._execute_select_internal(sub_sel^, sub_rows, sub_cols)
+                self._execute_select_internal(sub_sel, sub_rows, sub_cols)
                 if len(sub_rows) > 0 and len(sub_rows[0]) > 0:
                     var scalar_val = sub_rows[0][0].copy()
-                    expr = Expr.literal(scalar_val^)
+                    expr = Expr.literal(scalar_val)
                     return
         for i in range(len(expr.args)):
             self._resolve_subqueries(expr.args[i])
@@ -1385,7 +1385,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                         var anchor_sub = cte_sub.copy()
                         anchor_sub.compound_op = COMPOUND_NONE
                         anchor_sub.compound_next = List[SelectStmt]()
-                        self._execute_select_internal(anchor_sub^, cte_rows, cte_cols)
+                        self._execute_select_internal(anchor_sub, cte_rows, cte_cols)
 
                         # Create temporary table for CTE in schema
                         var temp_t = TableDef(cte.name, len(self.tables))
@@ -1395,7 +1395,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                         else:
                             for c in range(len(cte_cols)):
                                 temp_t.add_column(ColumnDef(cte_cols[c], SQLITE_INTEGER, False))
-                        self.schema.add_table(temp_t^)
+                        self.schema.add_table(temp_t)
                         var temp_btree = MemBTree()
                         for r in range(len(cte_rows)):
                             var vals = List[Value]()
@@ -1446,7 +1446,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                                 vals.append(all_accumulated[r][c].copy())
                             self.tables[bt_idx].insert(Int64(r + 1), encode_record(vals))
                     else:
-                        self._execute_select_internal(cte_sub^, cte_rows, cte_cols)
+                        self._execute_select_internal(cte_sub, cte_rows, cte_cols)
                         var temp_t = TableDef(cte.name, len(self.tables))
                         if len(cte.columns) > 0:
                             for c in range(len(cte.columns)):
@@ -1454,7 +1454,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                         else:
                             for c in range(len(cte_cols)):
                                 temp_t.add_column(ColumnDef(cte_cols[c], SQLITE_TEXT, False))
-                        self.schema.add_table(temp_t^)
+                        self.schema.add_table(temp_t)
                         var temp_btree = MemBTree()
                         for r in range(len(cte_rows)):
                             var vals = List[Value]()
@@ -1501,7 +1501,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 vals.append(Value.of_text(tbl.name))
                 vals.append(Value.of_int(Int64(tbl.btree_idx + 1)))
                 vals.append(Value.of_text("CREATE TABLE " + tbl.name))
-                candidate_rows.append(Row(vals^, table_col_names.copy()))
+                candidate_rows.append(Row(vals, table_col_names.copy()))
             for i in range(len(self.schema.indices)):
                 var idx = self.schema.indices[i]
                 var vals = List[Value]()
@@ -1510,7 +1510,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 vals.append(Value.of_text(idx.table_name))
                 vals.append(Value.of_int(Int64(idx.btree_idx + 1)))
                 vals.append(Value.of_text("CREATE INDEX " + idx.name + " ON " + idx.table_name))
-                candidate_rows.append(Row(vals^, table_col_names.copy()))
+                candidate_rows.append(Row(vals, table_col_names.copy()))
             for v in range(len(self.schema.views)):
                 var view = self.schema.views[v]
                 var vals = List[Value]()
@@ -1519,7 +1519,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 vals.append(Value.of_text(view.name))
                 vals.append(Value.of_int(0))
                 vals.append(Value.of_text("CREATE VIEW " + view.name))
-                candidate_rows.append(Row(vals^, table_col_names.copy()))
+                candidate_rows.append(Row(vals, table_col_names.copy()))
             for tr in range(len(self.schema.triggers)):
                 var trg = self.schema.triggers[tr]
                 var vals = List[Value]()
@@ -1528,7 +1528,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 vals.append(Value.of_text(trg.table_name))
                 vals.append(Value.of_int(0))
                 vals.append(Value.of_text("CREATE TRIGGER " + trg.name + " " + trg.action_sql))
-                candidate_rows.append(Row(vals^, table_col_names.copy()))
+                candidate_rows.append(Row(vals, table_col_names.copy()))
 
         elif len(sel.from_subquery) > 0:
             # Derived table in FROM: FROM (SELECT ...) [AS alias]
@@ -1573,7 +1573,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                             var row_v = List[Value]()
                             for c in range(len(r)):
                                 row_v.append(r[c].copy())
-                            candidate_rows.append(Row(row_v^, table_col_names.copy()))
+                            candidate_rows.append(Row(row_v, table_col_names.copy()))
                 else:
                     raise Error("Virtual table module not found: " + tbl_def.virtual_module)
             else:
@@ -1642,7 +1642,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                         comb_vals.append(row1[c].copy())
                     for c in range(len(row2_vals)):
                         comb_vals.append(row2_vals[c].copy())
-                    var comb_row = Row(comb_vals^, new_table_col_names.copy())
+                    var comb_row = Row(comb_vals, new_table_col_names.copy())
                     var on_match = True
                     if len(join_cl.on_expr) > 0:
                         var on_res = eval_expr_row(join_cl.on_expr[0], comb_row, new_table_col_names, fn_registry=fn_reg)
@@ -1657,7 +1657,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                         comb_vals.append(row1[c].copy())
                     for _ in range(len(j_col_names)):
                         comb_vals.append(Value.of_null())
-                    var comb_row = Row(comb_vals^, new_table_col_names.copy())
+                    var comb_row = Row(comb_vals, new_table_col_names.copy())
                     next_candidates.append(comb_row^)
 
             candidate_rows = next_candidates^
@@ -1815,7 +1815,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                     var v = eval_expr_row(expr, candidate_rows[0] if len(candidate_rows) > 0 else empty_row, table_col_names, fn_registry=fn_reg)
                     agg_vals.append(v^)
 
-            out_rows.append(Row(agg_vals^, out_col_names.copy()))
+            out_rows.append(Row(agg_vals, out_col_names.copy()))
 
         # 3. GROUP BY Processing
         elif len(sel.group_by) > 0:
@@ -1935,7 +1935,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                         var v = eval_expr_row(expr, g_sub[0], table_col_names, fn_registry=fn_reg)
                         row_vals.append(v^)
                 
-                var out_row = Row(row_vals^, out_col_names.copy())
+                var out_row = Row(row_vals, out_col_names.copy())
                 var pass_having = True
                 if len(sel.having_expr) > 0:
                     var h_res = eval_expr_row(sel.having_expr[0], out_row, out_col_names, fn_registry=fn_reg)
@@ -2069,7 +2069,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                         else:
                             var v = eval_expr_row(col.expr, row, table_col_names, fn_registry=fn_reg)
                             row_vals.append(v^)
-                out_rows.append(Row(row_vals^, out_col_names.copy()))
+                out_rows.append(Row(row_vals, out_col_names.copy()))
 
         # 5. DISTINCT
         if sel.is_distinct and len(out_rows) > 1:

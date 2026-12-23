@@ -202,7 +202,7 @@ def decode_value[origin: Origin](serial_type: UInt32, p: Pointer[UInt8, origin])
         var buf = List[UInt8](capacity=blob_len)
         for i in range(blob_len):
             buf.append(p[unsafe_offset=i])
-        return Value.of_blob(buf^)
+        return Value.of_blob(buf)
     if serial_type >= 13 and (serial_type % 2 == 1):
         # UTF-8 Text string
         var str_len = Int((serial_type - 13) // 2)

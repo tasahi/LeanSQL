@@ -141,7 +141,7 @@ The following represents edge cases, optional concurrency modes, and advanced pl
   - Verify SQLAlchemy `create_engine` / `Session` CRUD operations work against `leansql` as a drop-in `pysqlite` module.
 - **Verification**: Run SQLAlchemy ORM CRUD tests (`UserAccount`, `InventoryFolder`, `AvatarAppearance`, `SceneObject` models) against `leansql`.
 
-### Phase 5: Mojo 1.2 Warning Cleanup & Real-World Integration Testing
+### Phase 5: Mojo 1.2 Warning Cleanup & Real-World Integration Testing (**Completed** — see [phase_5_walkthrough.md](file:///home/tasahi/Mojo/Lean_proy/LeanSQL/docs/stages/phase_5_walkthrough.md))
 - **Targets**: `src/engine/connection.mojo`, `src/sql/parser.mojo`, `tests/`
 - **Deliverables**:
   - Remove redundant `^` transfers on borrowed arguments for a zero-warning Mojo 1.2.0 build.
@@ -153,5 +153,5 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 ## 4. Verification & Quality Metrics
 
 - **Pure-Mojo Ratio**: **100% Pure Mojo** (Zero C dependencies or runtime fallbacks).
-- **Master Test Runner**: **31 Test Suites** spanning **459 / 459 Test Assertions Passing (100% Success)**.
+- **Master Test Runner**: **32 Test Suites** spanning **468 / 468 Test Assertions Passing (100% Success)** with **0 compiler warnings**.
 - **Supported Platforms**: Native Linux (`x86_64`, `aarch64`), Windows WSL, and Python DB-API bindings.

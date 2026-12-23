@@ -293,7 +293,7 @@ def read_wal_frames(db_path: String, page_size: Int) raises -> List[WalFrame]:
         var data = List[UInt8](capacity=page_size)
         for b in range(page_size):
             data.append(buf[off + WAL_FRAME_HEADER_SIZE + b])
-        frames.append(WalFrame(pgno, db_sz, data^))
+        frames.append(WalFrame(pgno, db_sz, data))
         off += frame_stride
 
     return frames^

@@ -897,7 +897,7 @@ def parse_expr_atom(tokens: List[Token], mut pos: Int) raises -> Expr:
                 lo = Int(c_lo - 65 + 10)
             blob_bytes.append(UInt8((hi << 4) | lo))
             bi += 2
-        return Expr.literal(Value.of_blob(blob_bytes^))
+        return Expr.literal(Value.of_blob(blob_bytes))
 
     # 5. Star (*)
     if t.token_type == TK_STAR:
@@ -1313,7 +1313,7 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
                 elif pos < len(tokens) and tokens[pos].token_type == TK_ID and tokens[pos].token_type != TK_FROM and tokens[pos].token_type != TK_COMMA:
                     alias_name = tokens[pos].text
                     pos += 1
-                select.columns.append(SelectColumn(col_expr^, alias_name))
+                select.columns.append(SelectColumn(col_expr, alias_name))
                 if pos < len(tokens) and tokens[pos].token_type == TK_COMMA:
                     pos += 1
                 else:
@@ -1556,7 +1556,7 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
             if pos < len(tokens) and tokens[pos].token_type == TK_EQ:
                 pos += 1
             var val_expr = parse_expr(tokens, pos)
-            update.assignments.append(UpdateAssignment(col_name, val_expr^))
+            update.assignments.append(UpdateAssignment(col_name, val_expr))
             if pos < len(tokens) and tokens[pos].token_type == TK_COMMA:
                 pos += 1
             else:
