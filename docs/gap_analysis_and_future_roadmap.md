@@ -126,7 +126,7 @@ The following represents edge cases, optional concurrency modes, and advanced pl
   - Update `_load_from_disk()` and `_save_to_disk()` to read/write multi-level B-trees and overflow pages.
 - **Verification**: Open and query a real multi-MB SQLite 3 database (e.g. `simop`'s 13 MB `OpenSim.db` with 29 tables and 433 `assets` rows) and verify 100% row/byte parity against `sqlite3`.
 
-### Phase 3: Multi-Connection Concurrency, Cache Coherence & WAL Mode
+### Phase 3: Multi-Connection Concurrency, Cache Coherence & WAL Mode (**Completed** — see [phase_3_walkthrough.md](file:///home/tasahi/Mojo/Lean_proy/LeanSQL/docs/stages/phase_3_walkthrough.md))
 - **Targets**: `src/vfs/vfs_os.mojo`, `src/vfs/pager.mojo`, `src/vfs/journal.mojo`, `src/engine/connection.mojo`
 - **Deliverables**:
   - Check `file_change_counter` in the 100-byte header before reads and reload dirty/stale pages under VFS lock coordination.
@@ -153,5 +153,5 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 ## 4. Verification & Quality Metrics
 
 - **Pure-Mojo Ratio**: **100% Pure Mojo** (Zero C dependencies or runtime fallbacks).
-- **Master Test Runner**: **29 Test Suites** spanning **436 / 436 Test Assertions Passing (100% Success)**.
+- **Master Test Runner**: **30 Test Suites** spanning **444 / 444 Test Assertions Passing (100% Success)**.
 - **Supported Platforms**: Native Linux (`x86_64`, `aarch64`), Windows WSL, and Python DB-API bindings.

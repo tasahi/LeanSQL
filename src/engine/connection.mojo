@@ -103,6 +103,17 @@ from src.engine.vtab import (
 )
 from src.core.utf import nocase_compare
 from src.vfs.vfs_os import VFS, DiskFile
+from src.vfs.journal import (
+    JOURNAL_MODE_DELETE,
+    JOURNAL_MODE_PERSIST,
+    JOURNAL_MODE_OFF,
+    JOURNAL_MODE_TRUNCATE,
+    JOURNAL_MODE_MEMORY,
+    JOURNAL_MODE_WAL,
+    WalFrame,
+    write_wal_file,
+    read_wal_frames,
+)
 
 
 struct SavepointSnapshot(ImplicitlyCopyable, Copyable, Movable):
@@ -216,6 +227,8 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
     var fn_registry: FunctionRegistry
     var vtab_modules: List[VirtualTableModule]
     var loaded_extensions: List[DynamicLibrary]
+    var file_change_counter: UInt32
+    var journal_mode: Int
 
     def __init__(out self, database: String = ":memory:"):
         self.database = database
@@ -230,6 +243,8 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         self.fn_registry = FunctionRegistry()
         self.vtab_modules = List[VirtualTableModule]()
         self.loaded_extensions = List[DynamicLibrary]()
+        self.file_change_counter = 0
+        self.journal_mode = JOURNAL_MODE_DELETE
         if self.database != ":memory:" and self.database != "":
             try:
                 self._load_from_disk()
@@ -249,6 +264,8 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         self.fn_registry = copy.fn_registry.copy()
         self.vtab_modules = copy.vtab_modules.copy()
         self.loaded_extensions = copy.loaded_extensions.copy()
+        self.file_change_counter = copy.file_change_counter
+        self.journal_mode = copy.journal_mode
 
     def __init__(out self, *, deinit move: Self):
         self.database = move.database^
@@ -263,6 +280,8 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         self.fn_registry = move.fn_registry^
         self.vtab_modules = move.vtab_modules^
         self.loaded_extensions = move.loaded_extensions^
+        self.file_change_counter = move.file_change_counter
+        self.journal_mode = move.journal_mode
 
     def register_function(mut self, name: String, f: def(List[Value]) thin -> Value):
         """ Registers a custom scalar SQL function for execution."""
@@ -539,7 +558,41 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
 
         return child_pgnos[0]
 
-    def _save_to_disk(self) raises:
+    def _read_disk_change_counter(self) -> UInt32:
+        """ Reads the 4-byte file_change_counter at offset 24 of the database header."""
+        if self.database == ":memory:" or self.database == "":
+            return 0
+        try:
+            var vfs = VFS()
+            if not vfs.file_exists(self.database):
+                return 0
+            var f = vfs.open_disk(self.database, read_only=True, create=False)
+            if f.file_size() < 28:
+                f.close()
+                return 0
+            var hdr = List[UInt8](capacity=28)
+            for _ in range(28):
+                hdr.append(0)
+            _ = f.read(0, 28, hdr.unsafe_ptr())
+            f.close()
+            return (
+                (UInt32(hdr[24]) << 24)
+                | (UInt32(hdr[25]) << 16)
+                | (UInt32(hdr[26]) << 8)
+                | UInt32(hdr[27])
+            )
+        except:
+            return 0
+
+    def _sync_if_stale(mut self) raises:
+        """ Reloads from disk if another connection updated file_change_counter."""
+        if self.database == ":memory:" or self.database == "" or not self.autocommit_mode:
+            return
+        var disk_cc = self._read_disk_change_counter()
+        if disk_cc != 0 and disk_cc != self.file_change_counter:
+            self._load_from_disk()
+
+    def _save_to_disk(mut self) raises:
         """ Persists schema and all B-tree table records to disk in standard SQLite 3 binary page format."""
         if (
             self.database == ":memory:"
@@ -596,13 +649,17 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         _ = self._write_table_btree(pages, page_size, usable_size, master_cells, 1)
 
         # --- Write 100-byte Database Header into Page 1 ---
+        var disk_cc = self._read_disk_change_counter()
+        var next_cc = (self.file_change_counter if self.file_change_counter > disk_cc else disk_cc) + 1
+        self.file_change_counter = next_cc
+
         var db_hdr = DbHeader()
         db_hdr.page_size = UInt32(page_size)
         db_hdr.db_size_pages = UInt32(len(pages))
         db_hdr.schema_cookie = 1
         db_hdr.schema_format = 4
-        db_hdr.file_change_counter = 1
-        db_hdr.version_valid_for = 1
+        db_hdr.file_change_counter = next_cc
+        db_hdr.version_valid_for = next_cc
         var hdr_bytes = db_hdr.encode()
         for i in range(100):
             pages[0][i] = hdr_bytes[i]
@@ -613,6 +670,13 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
             _ = f.write(page_file_offset, page_size, pages[p_idx].unsafe_ptr())
 
         f.close()
+
+        if self.journal_mode == JOURNAL_MODE_WAL:
+            var wal_frames = List[WalFrame](capacity=len(pages))
+            var db_sz = UInt32(len(pages))
+            for p_idx in range(len(pages)):
+                wal_frames.append(WalFrame(UInt32(p_idx + 1), db_sz, pages[p_idx]))
+            write_wal_file(self.database, page_size, wal_frames)
 
     def _load_from_disk(mut self) raises:
         """ Reloads schema and tables from disk in standard SQLite 3 binary page format."""
@@ -655,6 +719,23 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
 
             var reserved_space = Int(buf[20])
             var usable_size = page_size - reserved_space
+            if len(buf) >= 28:
+                self.file_change_counter = (
+                    (UInt32(buf[24]) << 24)
+                    | (UInt32(buf[25]) << 16)
+                    | (UInt32(buf[26]) << 8)
+                    | UInt32(buf[27])
+                )
+
+            # Overlay committed WAL frames if <database>-wal exists
+            var wal_frames = read_wal_frames(self.database, page_size)
+            for wf_i in range(len(wal_frames)):
+                var wf = wal_frames[wf_i]
+                if wf.pgno >= 1:
+                    var p_off = (Int(wf.pgno) - 1) * page_size
+                    if p_off + page_size <= len(buf):
+                        for b in range(page_size):
+                            buf[p_off + b] = wf.data[b]
 
             self.schema = SchemaCatalog()
             self.tables = List[MemBTree]()
@@ -730,6 +811,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
 
     def _execute_insert_internal(mut self, ins: InsertStmt) raises:
         """ Executes an INSERT statement, including INSERT...SELECT, virtual tables, and AFTER INSERT triggers."""
+        self._sync_if_stale()
         var tbl_opt = self.schema.find_table(ins.table_name)
         if not tbl_opt:
             raise Error("no such table: " + ins.table_name)
@@ -942,6 +1024,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
 
         # 6. UPDATE
         elif st == STMT_UPDATE:
+            self._sync_if_stale()
             var fn_reg = Optional(self.fn_registry.copy())
             var upd = ast.update_stmt[0].copy()
             var tbl_opt = self.schema.find_table(upd.table_name)
@@ -1079,6 +1162,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
 
         # 8. SELECT
         elif st == STMT_SELECT:
+            self._sync_if_stale()
             self.change_count = -1
             self._execute_select_internal(ast.select_stmt[0].copy(), out_rows, out_cols)
 
@@ -1140,6 +1224,46 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                     var vals = List[Value]()
                     vals.append(Value.of_int(self.schema.user_version))
                     out_rows.append(Row(vals^, out_cols.copy()))
+            elif nocase_compare(prg.pragma_name, "journal_mode") == 0:
+                out_cols.append("journal_mode")
+                if prg.has_val:
+                    var m = prg.pragma_val
+                    if nocase_compare(m, "WAL") == 0:
+                        self.journal_mode = JOURNAL_MODE_WAL
+                    elif nocase_compare(m, "PERSIST") == 0:
+                        self.journal_mode = JOURNAL_MODE_PERSIST
+                    elif nocase_compare(m, "TRUNCATE") == 0:
+                        self.journal_mode = JOURNAL_MODE_TRUNCATE
+                    elif nocase_compare(m, "MEMORY") == 0:
+                        self.journal_mode = JOURNAL_MODE_MEMORY
+                    elif nocase_compare(m, "OFF") == 0:
+                        self.journal_mode = JOURNAL_MODE_OFF
+                    else:
+                        self.journal_mode = JOURNAL_MODE_DELETE
+                var mode_str = "delete"
+                if self.journal_mode == JOURNAL_MODE_WAL:
+                    mode_str = "wal"
+                elif self.journal_mode == JOURNAL_MODE_PERSIST:
+                    mode_str = "persist"
+                elif self.journal_mode == JOURNAL_MODE_TRUNCATE:
+                    mode_str = "truncate"
+                elif self.journal_mode == JOURNAL_MODE_MEMORY:
+                    mode_str = "memory"
+                elif self.journal_mode == JOURNAL_MODE_OFF:
+                    mode_str = "off"
+                var vals = List[Value]()
+                vals.append(Value.of_text(mode_str))
+                out_rows.append(Row(vals^, out_cols.copy()))
+            elif nocase_compare(prg.pragma_name, "wal_checkpoint") == 0:
+                out_cols.append("busy")
+                out_cols.append("log")
+                out_cols.append("checkpointed")
+                self._save_to_disk()
+                var vals = List[Value]()
+                vals.append(Value.of_int(0))
+                vals.append(Value.of_int(0))
+                vals.append(Value.of_int(0))
+                out_rows.append(Row(vals^, out_cols.copy()))
 
         # 10. ALTER TABLE
         elif st == STMT_ALTER_TABLE:

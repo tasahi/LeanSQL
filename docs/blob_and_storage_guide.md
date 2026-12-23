@@ -87,3 +87,12 @@ LeanSQL automatically splits large tables across multiple 4 KB B-tree pages and 
 - **No 4 KB row limit**: Multi-KB `BLOB` or `TEXT` payloads (e.g., 10 KB+ assets, images, or serialized structs) are stored and reloaded without truncation.
 - **No single-page table limit**: Tables with hundreds or thousands of rows span multiple leaf and interior B-tree pages.
 - **Standard SQLite 3 format**: `.db` files written by LeanSQL can be opened and verified with standard `sqlite3` (`PRAGMA integrity_check` returns `ok`), and `.db` files created by `sqlite3` can be opened and queried directly in LeanSQL.
+
+---
+
+## 5. Multi-Connection Concurrency & WAL Mode
+
+LeanSQL supports multiple concurrent connections to the same `.db` file with automatic cache coherence:
+
+- **Automatic Cache Coherence**: Connections track `file_change_counter` in the database header and automatically reload when another connection commits changes.
+- **WAL Mode**: Enable Write-Ahead Logging with `PRAGMA journal_mode=WAL;` (creates `-wal` and `-shm` files) and checkpoint with `PRAGMA wal_checkpoint;`.
