@@ -30,6 +30,7 @@ from tests.storage.test_suite_29_multipage_overflow import run_multipage_overflo
 from tests.vfs.test_suite_30_concurrency_wal import run_concurrency_wal_tests
 from tests.interop.test_suite_31_c_abi_bind import run_c_abi_bind_tests
 from tests.engine.test_suite_32_simop_integration import run_simop_integration_tests
+from tests.storage.test_suite_33_sqlite_file_compat import run_sqlite_file_compat_tests
 
 
 def main() raises:
@@ -70,6 +71,7 @@ def main() raises:
     run_concurrency_wal_tests(h)
     run_c_abi_bind_tests(h)
     run_simop_integration_tests(h)
+    run_sqlite_file_compat_tests(h)
 
     print("\n=======================================================================")
     print("                    FINAL EXTENDED TEST SUITE RESULTS                  ")

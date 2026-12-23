@@ -5,12 +5,21 @@ from src.engine.connection import connect
 from src.vfs.vfs_os import VFS
 
 
+
+def _remove_db_files(path: String) raises:
+    """ Starts each run from a fresh database (and drops any -wal/-shm left by a previous run)."""
+    var vfs = VFS()
+    for suffix in ["", "-wal", "-shm", "-leansql-tmp"]:
+        if vfs.file_exists(path + suffix):
+            vfs.delete_file(path + suffix)
+
 def run_concurrency_wal_tests(mut h: TestHarness) raises:
     print("\n=======================================================")
     print("=== Suite 30: Multi-Connection & WAL Mode           ===")
     print("=======================================================")
 
     var db_path = "suite30_concurrency.db"
+    _remove_db_files(db_path)
 
     # 1. Two connections: con1 writes, con2 reads without reopening
     var con1 = connect(db_path)

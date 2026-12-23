@@ -118,18 +118,22 @@ struct Token(ImplicitlyCopyable, Copyable, Movable):
     """ Represents an SQL lexer token with type tag and string slice value."""
     var token_type: Int
     var text: String
+    var double_quoted: Bool  # "..." token: an identifier if such a column exists, else a string
 
-    def __init__(out self, token_type: Int, text: String):
+    def __init__(out self, token_type: Int, text: String, double_quoted: Bool = False):
         self.token_type = token_type
         self.text = text
+        self.double_quoted = double_quoted
 
     def __init__(out self, *, copy: Self):
         self.token_type = copy.token_type
         self.text = copy.text
+        self.double_quoted = copy.double_quoted
 
     def __init__(out self, *, deinit move: Self):
         self.token_type = move.token_type
         self.text = move.text^
+        self.double_quoted = move.double_quoted
 
 
 def is_digit(c: UInt8) -> Bool:
@@ -138,8 +142,15 @@ def is_digit(c: UInt8) -> Bool:
 
 
 def is_alpha(c: UInt8) -> Bool:
-    """ Checks if ASCII byte is a-z, A-Z, or underscore."""
-    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+    """ Checks if byte can start an identifier: a-z, A-Z, underscore, or a UTF-8 multibyte byte."""
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
+
+
+def _slice_str(bytes: Span[UInt8, _], start: Int, end: Int) -> String:
+    """ Builds a String from a UTF-8 byte range without re-encoding each byte."""
+    if end <= start:
+        return String()
+    return String(StringSlice(unsafe_from_utf8=bytes[start:end]))
 
 
 def tokenize_sql(sql: String) raises -> List[Token]:
@@ -152,9 +163,19 @@ def tokenize_sql(sql: String) raises -> List[Token]:
     while i < n:
         var c = bytes[i]
 
-        # 1. Skip whitespace
-        if c == 32 or c == 9 or c == 10 or c == 13:
+        # 1. Skip whitespace and comments
+        if c == 32 or c == 9 or c == 10 or c == 13 or c == 12 or c == 11:
             i += 1
+            continue
+        if c == 45 and i + 1 < n and bytes[i + 1] == 45:  # '--' line comment
+            while i < n and bytes[i] != 10:
+                i += 1
+            continue
+        if c == 47 and i + 1 < n and bytes[i + 1] == 42:  # '/* ... */' block comment
+            i += 2
+            while i + 1 < n and not (bytes[i] == 42 and bytes[i + 1] == 47):
+                i += 1
+            i += 2
             continue
 
         # 2. Multi-character operators
@@ -246,17 +267,45 @@ def tokenize_sql(sql: String) raises -> List[Token]:
             var quote_char = c
             var s = String()
             i += 1
+            var seg_start = i
             while i < n:
                 if bytes[i] == quote_char:
+                    s += _slice_str(bytes, seg_start, i)
                     if i + 1 < n and bytes[i + 1] == quote_char:
                         s += chr(Int(quote_char))
                         i += 2
+                        seg_start = i
                         continue
                     i += 1
+                    seg_start = -1
                     break
-                s += chr(Int(bytes[i]))
                 i += 1
-            tokens.append(Token(TK_STRING, s))
+            if seg_start >= 0:
+                s += _slice_str(bytes, seg_start, n)
+            tokens.append(Token(TK_STRING, s, quote_char == 34))
+            continue
+
+        # 4b. Quoted identifiers: `name` and [name]
+        if c == 96 or c == 91:  # '`' or '['
+            var close_char: UInt8 = 96 if c == 96 else 93
+            var ident = String()
+            i += 1
+            var id_start = i
+            while i < n:
+                if bytes[i] == close_char:
+                    ident += _slice_str(bytes, id_start, i)
+                    if c == 96 and i + 1 < n and bytes[i + 1] == 96:
+                        ident += "`"
+                        i += 2
+                        id_start = i
+                        continue
+                    i += 1
+                    id_start = -1
+                    break
+                i += 1
+            if id_start >= 0:
+                ident += _slice_str(bytes, id_start, n)
+            tokens.append(Token(TK_ID, ident))
             continue
 
         # 5. Numeric literals (Integers or Floats)
@@ -279,11 +328,11 @@ def tokenize_sql(sql: String) raises -> List[Token]:
 
         # 5b. Hex blob literals: X'...' or x'...'
         if (c == 88 or c == 120) and i + 1 < n and bytes[i + 1] == 39:
-            var hex_str = String()
             i += 2
+            var hex_start = i
             while i < n and bytes[i] != 39:
-                hex_str += chr(Int(bytes[i]))
                 i += 1
+            var hex_str = _slice_str(bytes, hex_start, i)
             if i < n and bytes[i] == 39:
                 i += 1
             tokens.append(Token(TK_BLOB, hex_str))
@@ -291,10 +340,10 @@ def tokenize_sql(sql: String) raises -> List[Token]:
 
         # 6. Keywords & Identifiers
         if is_alpha(c):
-            var word = String()
-            while i < n and (is_alpha(bytes[i]) or is_digit(bytes[i])):
-                word += chr(Int(bytes[i]))
+            var word_start = i
+            while i < n and (is_alpha(bytes[i]) or is_digit(bytes[i]) or bytes[i] == 36):
                 i += 1
+            var word = _slice_str(bytes, word_start, i)
 
             if nocase_compare(word, "SELECT") == 0:
                 tokens.append(Token(TK_SELECT, word))

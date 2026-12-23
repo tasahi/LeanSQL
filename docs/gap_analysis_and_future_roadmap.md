@@ -9,7 +9,7 @@ tags:
   - roadmap
   - parity
   - pure-mojo
-version: "1.1"
+version: "1.2"
 last_updated: "2026-12-23"
 status: active
 ---
@@ -51,8 +51,8 @@ The LeanSQL pure-Mojo database engine currently delivers 100% functional impleme
 | **Window Functions & Triggers** | `window.c`, `trigger.c` | `src/engine/connection.mojo`, `src/engine/schema.mojo` | **Full Parity**: Window specs (`OVER (PARTITION BY ... ORDER BY ...)`), `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LEAD`, `LAG`; in-transaction synchronous triggers (`AFTER INSERT/UPDATE/DELETE`). |
 | **Schema & PRAGMA** | `pragma.c`, `alter.c` | `src/engine/connection.mojo`, `src/engine/schema.mojo` | **Full Parity**: `table_info`, `index_list`, `user_version`, `sqlite_master`, `ALTER TABLE RENAME/ADD/DROP COLUMN`, virtual views (`CREATE VIEW / DROP VIEW`). |
 | **Interactive CLI Shell** | `shell.c` | `src/interop/cli.mojo`, `leansql.mojo` | **Full Parity**: Dot commands (`.help`, `.tables`, `.schema`, `.mode`, `.headers`, `.timer`, `.separator`, `.nullvalue`, `.read`, `.dump`, `.quit`), formatted output (`list`, `column`, `csv`, `line`). |
-| **C-ABI & Shared Library** | `sqlite3.h`, `main.c` | `src/interop/c_api.mojo`, `include/leansql.h` | **Full Parity**: Standard C ABI export symbols and C header for C, C++, Rust, and Python bindings. |
-| **Python DB-API Client** | `test_sqlite3.py` / `sqlite3` | `leansql_driver.py`, `src/interop/py_export.mojo`, `leansql.so` | **Full Parity**: Python standard library drop-in replacement (`connect()`, `Connection`, `Cursor`, `Row`, `OperationalError`). |
+| **C-ABI & Shared Library** | `sqlite3.h`, `main.c` | `src/interop/c_api.mojo`, `include/leansql.h` | **Not exported** (see Gap 11): `c_api.mojo` has Mojo-typed functions only (no `@export`/`abi("C")`), so `include/leansql.h` has no binary behind it. |
+| **Python DB-API Client** | `test_sqlite3.py` / `sqlite3` | `leansqlean_driver.py`, `src/interop/py_export.mojo`, `leansql.so` | **Partial** (see Gap 10): the driver works over the compiled extension, but `leansql.py` falls back to the system `libsqlite3` when `leansql.so` is absent, and `?` binding is string-spliced in Python. |
 | **Full-Text Search (FTS)** | `fts5` / `leansql-text` | `src/ext/fts.mojo` | **Full Parity**: Alphanumeric tokenization, case-folding, `fts_match`, BM25 relevance ranking, `highlight()`, `snippet()`. |
 | **SIMD Vector Search** | `sqlite-vec` / `leansql-vector` | `src/ext/vector.mojo` | **Full Parity**: Float vector parsing, Cosine distance, Euclidean (L2) distance, Dot product, KNN nearest-neighbor search. |
 | **Virtual Tables & Extension Loader** | `vtab.c`, `os.c` | `src/engine/vtab.mojo`, `src/engine/connection.mojo`, `src/engine/functions.mojo` | **Full Parity**: `CREATE VIRTUAL TABLE ... USING`, `VirtualTableModule`, `VirtualTableCursor`, `IndexConstraint`, `load_extension` (`dlopen`/`dlsym`), and `register_function`. |
@@ -150,8 +150,38 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 
 ---
 
-## 4. Verification & Quality Metrics
+### Phase 6: SQLite File-Format Fidelity & Corruption Fixes (**Completed** — see [phase_6_walkthrough.md](stages/phase_6_walkthrough.md))
+- **Why**: A post-roadmap review checked LeanSQL-written files with the reference SQLite library. It found that opening and closing a real database corrupted it, and that DDL text, indexes, views and triggers were lost. It also found that uncommitted transactions were persisted on close and that duplicate `CREATE TABLE` produced an invalid schema.
+- **Deliverables**: original DDL preserved; index and autoindex b-trees written; views and triggers persisted; NOT NULL/UNIQUE/CHECK enforced atomically; INTEGER PRIMARY KEY semantics; transactions deferred to COMMIT; UTF-8-safe tokenizer and binder; validated WAL reading; SQLite-compatible `fcntl` locking with a rollback journal and hot-journal recovery; `dlopen` via `std.ffi.OwnedDLHandle`.
+- **Verification**: Suite 33 runs SQLite's `PRAGMA integrity_check` on every file LeanSQL writes, plus SQLite ↔ LeanSQL round trips and crash recovery.
+
+---
+
+## 4. Open Gaps After Phase 6
+
+### Gap 9: Query-Side Correctness
+- `SELECT rowid` returns NULL, and views are persisted but cannot be queried (`no such table`).
+- `BEFORE` triggers are stored but never fired. `ALTER TABLE RENAME COLUMN` does not rewrite dependent views or triggers.
+- **Priority**: **High**.
+
+### Gap 10: Python Layer Runs Against Real SQLite
+- `leansql.py` silently loads the system `libsqlite3` when `leansql.so` is missing, so the Phase 4 DB-API/SQLAlchemy tests passed against real SQLite.
+- `leansqlean_driver.py` substitutes `?` with `str.replace`, so a `?` inside a string literal consumes a parameter. `cursor.description` has no type codes.
+- `tests/interop/test_leansql_python_driver.py` imports a non-existent `leansql_driver` module, which stops `tests/run_tests.sh` after the Mojo suites. `test_python_interop.py` calls a removed `execute_count`.
+- **Priority**: **High**.
+
+### Gap 11: C-ABI Has No Exported Symbols
+- `include/leansql.h` declares `sqlite3_*` functions, but `c_api.mojo` exports none, so no C-callable library is built. The Python extension (`PyInit_leansql`) also shadows `leansql.py` when both sit in one directory.
+- **Priority**: **Medium**.
+
+### Gap 12: Concurrency Model
+- Each commit rewrites the whole file under an EXCLUSIVE lock (crash-safe and SQLite-compatible, but O(database size) per write). There is no reader/writer concurrency, and `journal_mode=WAL` writes a redundant WAL copy rather than an append-only log.
+- **Priority**: **Medium**.
+
+---
+
+## 5. Verification & Quality Metrics
 
 - **Pure-Mojo Ratio**: **100% Pure Mojo** (Zero C dependencies or runtime fallbacks).
-- **Master Test Runner**: **32 Test Suites** spanning **468 / 468 Test Assertions Passing (100% Success)** with **0 compiler warnings**.
+- **Master Test Runner**: **33 Test Suites** spanning **507 / 507 Test Assertions Passing** with **0 compiler warnings**; Suite 33 verifies LeanSQL-written files with the reference SQLite library (`PRAGMA integrity_check`).
 - **Supported Platforms**: Native Linux (`x86_64`, `aarch64`), Windows WSL, and Python DB-API bindings.

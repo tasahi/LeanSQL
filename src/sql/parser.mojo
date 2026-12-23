@@ -405,25 +405,29 @@ struct SelectStmt(ImplicitlyCopyable, Copyable, Movable):
 struct InsertStmt(ImplicitlyCopyable, Copyable, Movable):
     var table_name: String
     var columns: List[String]
-    var values: List[Expr]
+    var values: List[Expr]  # first VALUES tuple
+    var extra_rows: List[List[Expr]]  # further tuples of a multi-row VALUES clause
     var select_stmt: List[SelectStmt]
 
     def __init__(out self, table_name: String):
         self.table_name = table_name
         self.columns = List[String]()
         self.values = List[Expr]()
+        self.extra_rows = List[List[Expr]]()
         self.select_stmt = List[SelectStmt]()
 
     def __init__(out self, *, copy: Self):
         self.table_name = copy.table_name
         self.columns = copy.columns.copy()
         self.values = copy.values.copy()
+        self.extra_rows = copy.extra_rows.copy()
         self.select_stmt = copy.select_stmt.copy()
 
     def __init__(out self, *, deinit move: Self):
         self.table_name = move.table_name^
         self.columns = move.columns^
         self.values = move.values^
+        self.extra_rows = move.extra_rows^
         self.select_stmt = move.select_stmt^
 
     def __deinit__(deinit self):
@@ -494,18 +498,67 @@ struct DeleteStmt(ImplicitlyCopyable, Copyable, Movable):
 struct CreateTableStmt(ImplicitlyCopyable, Copyable, Movable):
     var table_name: String
     var columns: List[ColumnDef]
+    var if_not_exists: Bool
+    var is_temp: Bool
+    var without_rowid: Bool
+    var has_generated: Bool
+    var autoincrement: Bool
+    var check_exprs: List[Expr]
+    var auto_indexes: List[IndexDef]
+    # Implicit-index candidates (column/table PRIMARY KEY and UNIQUE constraints), in textual order.
+    var cand_cols: List[List[String]]
+    var cand_colls: List[List[String]]
+    var cand_is_pk: List[Bool]
+    var pk_col_level_desc: Bool
+    var pk_from_column: Bool
 
     def __init__(out self, table_name: String):
         self.table_name = table_name
         self.columns = List[ColumnDef]()
+        self.if_not_exists = False
+        self.is_temp = False
+        self.without_rowid = False
+        self.has_generated = False
+        self.autoincrement = False
+        self.check_exprs = List[Expr]()
+        self.auto_indexes = List[IndexDef]()
+        self.cand_cols = List[List[String]]()
+        self.cand_colls = List[List[String]]()
+        self.cand_is_pk = List[Bool]()
+        self.pk_col_level_desc = False
+        self.pk_from_column = False
 
     def __init__(out self, *, copy: Self):
         self.table_name = copy.table_name
         self.columns = copy.columns.copy()
+        self.if_not_exists = copy.if_not_exists
+        self.is_temp = copy.is_temp
+        self.without_rowid = copy.without_rowid
+        self.has_generated = copy.has_generated
+        self.autoincrement = copy.autoincrement
+        self.check_exprs = copy.check_exprs.copy()
+        self.auto_indexes = copy.auto_indexes.copy()
+        self.cand_cols = copy.cand_cols.copy()
+        self.cand_colls = copy.cand_colls.copy()
+        self.cand_is_pk = copy.cand_is_pk.copy()
+        self.pk_col_level_desc = copy.pk_col_level_desc
+        self.pk_from_column = copy.pk_from_column
 
     def __init__(out self, *, deinit move: Self):
         self.table_name = move.table_name^
         self.columns = move.columns^
+        self.if_not_exists = move.if_not_exists
+        self.is_temp = move.is_temp
+        self.without_rowid = move.without_rowid
+        self.has_generated = move.has_generated
+        self.autoincrement = move.autoincrement
+        self.check_exprs = move.check_exprs^
+        self.auto_indexes = move.auto_indexes^
+        self.cand_cols = move.cand_cols^
+        self.cand_colls = move.cand_colls^
+        self.cand_is_pk = move.cand_is_pk^
+        self.pk_col_level_desc = move.pk_col_level_desc
+        self.pk_from_column = move.pk_from_column
 
     def __deinit__(deinit self):
         pass
@@ -514,26 +567,46 @@ struct CreateTableStmt(ImplicitlyCopyable, Copyable, Movable):
 struct CreateIndexStmt(ImplicitlyCopyable, Copyable, Movable):
     var index_name: String
     var table_name: String
-    var columns: List[String]
+    var columns: List[String]  # "" for expression key columns
     var is_unique: Bool
+    var if_not_exists: Bool
+    var col_exprs: List[Expr]
+    var collations: List[String]
+    var descs: List[Bool]
+    var where_expr: List[Expr]
 
     def __init__(out self, index_name: String, table_name: String, is_unique: Bool):
         self.index_name = index_name
         self.table_name = table_name
         self.columns = List[String]()
         self.is_unique = is_unique
+        self.if_not_exists = False
+        self.col_exprs = List[Expr]()
+        self.collations = List[String]()
+        self.descs = List[Bool]()
+        self.where_expr = List[Expr]()
 
     def __init__(out self, *, copy: Self):
         self.index_name = copy.index_name
         self.table_name = copy.table_name
         self.columns = copy.columns.copy()
         self.is_unique = copy.is_unique
+        self.if_not_exists = copy.if_not_exists
+        self.col_exprs = copy.col_exprs.copy()
+        self.collations = copy.collations.copy()
+        self.descs = copy.descs.copy()
+        self.where_expr = copy.where_expr.copy()
 
     def __init__(out self, *, deinit move: Self):
         self.index_name = move.index_name^
         self.table_name = move.table_name^
         self.columns = move.columns^
         self.is_unique = move.is_unique
+        self.if_not_exists = move.if_not_exists
+        self.col_exprs = move.col_exprs^
+        self.collations = move.collations^
+        self.descs = move.descs^
+        self.where_expr = move.where_expr^
 
     def __deinit__(deinit self):
         pass
@@ -541,15 +614,19 @@ struct CreateIndexStmt(ImplicitlyCopyable, Copyable, Movable):
 
 struct DropIndexStmt(ImplicitlyCopyable, Copyable, Movable):
     var index_name: String
+    var if_exists: Bool
 
-    def __init__(out self, index_name: String):
+    def __init__(out self, index_name: String, if_exists: Bool = False):
         self.index_name = index_name
+        self.if_exists = if_exists
 
     def __init__(out self, *, copy: Self):
         self.index_name = copy.index_name
+        self.if_exists = copy.if_exists
 
     def __init__(out self, *, deinit move: Self):
         self.index_name = move.index_name^
+        self.if_exists = move.if_exists
 
     def __deinit__(deinit self):
         pass
@@ -644,18 +721,22 @@ struct AlterTableStmt(ImplicitlyCopyable, Copyable, Movable):
 struct CreateViewStmt(ImplicitlyCopyable, Copyable, Movable):
     var view_name: String
     var select_stmt: List[SelectStmt]
+    var if_not_exists: Bool
 
     def __init__(out self, view_name: String):
         self.view_name = view_name
         self.select_stmt = List[SelectStmt]()
+        self.if_not_exists = False
 
     def __init__(out self, *, copy: Self):
         self.view_name = copy.view_name
         self.select_stmt = copy.select_stmt.copy()
+        self.if_not_exists = copy.if_not_exists
 
     def __init__(out self, *, deinit move: Self):
         self.view_name = move.view_name^
         self.select_stmt = move.select_stmt^
+        self.if_not_exists = move.if_not_exists
 
     def __deinit__(deinit self):
         pass
@@ -663,15 +744,19 @@ struct CreateViewStmt(ImplicitlyCopyable, Copyable, Movable):
 
 struct DropViewStmt(ImplicitlyCopyable, Copyable, Movable):
     var view_name: String
+    var if_exists: Bool
 
-    def __init__(out self, view_name: String):
+    def __init__(out self, view_name: String, if_exists: Bool = False):
         self.view_name = view_name
+        self.if_exists = if_exists
 
     def __init__(out self, *, copy: Self):
         self.view_name = copy.view_name
+        self.if_exists = copy.if_exists
 
     def __init__(out self, *, deinit move: Self):
         self.view_name = move.view_name^
+        self.if_exists = move.if_exists
 
     def __deinit__(deinit self):
         pass
@@ -693,13 +778,15 @@ struct CreateTriggerStmt(ImplicitlyCopyable, Copyable, Movable):
     var event_type: Int # INSERT/UPDATE/DELETE
     var table_name: String
     var action_sql: String
+    var if_not_exists: Bool
 
-    def __init__(out self, name: String, timing: Int, event_type: Int, table_name: String, action_sql: String):
+    def __init__(out self, name: String, timing: Int, event_type: Int, table_name: String, action_sql: String, if_not_exists: Bool = False):
         self.name = name
         self.timing = timing
         self.event_type = event_type
         self.table_name = table_name
         self.action_sql = action_sql
+        self.if_not_exists = if_not_exists
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -707,6 +794,7 @@ struct CreateTriggerStmt(ImplicitlyCopyable, Copyable, Movable):
         self.event_type = copy.event_type
         self.table_name = copy.table_name
         self.action_sql = copy.action_sql
+        self.if_not_exists = copy.if_not_exists
 
     def __init__(out self, *, deinit move: Self):
         self.name = move.name^
@@ -714,6 +802,7 @@ struct CreateTriggerStmt(ImplicitlyCopyable, Copyable, Movable):
         self.event_type = move.event_type
         self.table_name = move.table_name^
         self.action_sql = move.action_sql^
+        self.if_not_exists = move.if_not_exists
 
     def __deinit__(deinit self):
         pass
@@ -752,15 +841,19 @@ struct CreateVirtualTableStmt(ImplicitlyCopyable, Copyable, Movable):
 
 struct DropTriggerStmt(ImplicitlyCopyable, Copyable, Movable):
     var name: String
+    var if_exists: Bool
 
-    def __init__(out self, name: String):
+    def __init__(out self, name: String, if_exists: Bool = False):
         self.name = name
+        self.if_exists = if_exists
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
+        self.if_exists = copy.if_exists
 
     def __init__(out self, *, deinit move: Self):
         self.name = move.name^
+        self.if_exists = move.if_exists
 
     def __deinit__(deinit self):
         pass
@@ -867,9 +960,14 @@ def parse_expr_atom(tokens: List[Token], mut pos: Int) raises -> Expr:
         var fval = Float64(atof(t.text))
         return Expr.literal(Value.of_float(fval))
 
-    # 4. String
+    # 4. String ('...'), or a double-quoted identifier ("...") that falls back to a string
+    #    when no column of that name exists (SQLite's rule).
     if t.token_type == TK_STRING:
         pos += 1
+        if t.double_quoted:
+            var dq = Expr.column(t.text)
+            dq.op = "dq"
+            return dq^
         return Expr.literal(Value.of_text(t.text))
 
     # 4b. Hex Blob literal (X'...')
@@ -1229,6 +1327,568 @@ def parse_expr(tokens: List[Token], mut pos: Int) raises -> Expr:
     return parse_expr_or(tokens, pos)
 
 
+# === DDL Parsing Helpers (CREATE TABLE / CREATE INDEX / DROP) ===
+
+
+def _is_word(tokens: List[Token], pos: Int, word: String) -> Bool:
+    """ True when tokens[pos] is the bare (unquoted) keyword or identifier `word`."""
+    if pos >= len(tokens):
+        return False
+    var tt = tokens[pos].token_type
+    if tt == TK_STRING or tt == TK_BLOB or tt == TK_EOF:
+        return False
+    return nocase_compare(tokens[pos].text, word) == 0
+
+
+def _is_name_token(t: Token) -> Bool:
+    """ True for identifiers, quoted identifiers and keywords usable as names (e.g. `key`)."""
+    if t.token_type == TK_ID or t.token_type == TK_STRING:
+        return True
+    if t.token_type == TK_EOF or t.token_type == TK_BLOB:
+        return False
+    var b = t.text.as_bytes()
+    if len(b) == 0:
+        return False
+    var c = b[0]
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
+
+
+def _syntax_error(tokens: List[Token], pos: Int) -> Error:
+    if pos < len(tokens) and tokens[pos].token_type != TK_EOF:
+        return Error("near \"" + tokens[pos].text + "\": syntax error")
+    return Error("incomplete input")
+
+
+def _parse_object_name(tokens: List[Token], mut pos: Int) raises -> String:
+    """ Parses `name` or `schema.name` (the schema prefix is dropped)."""
+    if pos >= len(tokens) or not _is_name_token(tokens[pos]):
+        raise _syntax_error(tokens, pos)
+    var name = tokens[pos].text
+    pos += 1
+    if pos + 1 < len(tokens) and tokens[pos].token_type == TK_DOT and _is_name_token(tokens[pos + 1]):
+        name = tokens[pos + 1].text
+        pos += 2
+    return name
+
+
+def _skip_if_not_exists(tokens: List[Token], mut pos: Int) -> Bool:
+    if _is_word(tokens, pos, "IF") and pos + 2 < len(tokens) and tokens[pos + 1].token_type == TK_NOT and _is_word(tokens, pos + 2, "EXISTS"):
+        pos += 3
+        return True
+    return False
+
+
+def _skip_if_exists(tokens: List[Token], mut pos: Int) -> Bool:
+    if _is_word(tokens, pos, "IF") and _is_word(tokens, pos + 1, "EXISTS"):
+        pos += 2
+        return True
+    return False
+
+
+def _skip_balanced(tokens: List[Token], mut pos: Int) raises:
+    """ Skips a parenthesized group starting at tokens[pos] == '('."""
+    var depth = 0
+    while pos < len(tokens) and tokens[pos].token_type != TK_EOF:
+        if tokens[pos].token_type == TK_LP:
+            depth += 1
+        elif tokens[pos].token_type == TK_RP:
+            depth -= 1
+            if depth == 0:
+                pos += 1
+                return
+        pos += 1
+    raise Error("incomplete input: unbalanced parentheses")
+
+
+def tokens_to_sql(tokens: List[Token], start: Int, end: Int) -> String:
+    """ Re-serializes tokens[start:end] as SQL text (string literals re-quoted)."""
+    var res = String()
+    for i in range(start, end):
+        var t = tokens[i]
+        var piece = t.text
+        if t.token_type == TK_STRING and t.double_quoted:
+            piece = "\"" + piece.replace("\"", "\"\"") + "\""
+        elif t.token_type == TK_STRING:
+            piece = "'" + piece.replace("'", "''") + "'"
+        elif t.token_type == TK_BLOB:
+            piece = "X'" + piece + "'"
+        if i > start:
+            var prev = tokens[i - 1].token_type
+            if not (prev == TK_LP or prev == TK_DOT or t.token_type == TK_RP or t.token_type == TK_COMMA or t.token_type == TK_DOT or t.token_type == TK_LP):
+                res += " "
+        res += piece
+    return res^
+
+
+def _sub_tokens(tokens: List[Token], start: Int, end: Int) -> List[Token]:
+    var sub = List[Token]()
+    for i in range(start, end):
+        sub.append(tokens[i].copy())
+    sub.append(Token(TK_EOF, ""))
+    return sub^
+
+
+def _parse_expr_range(tokens: List[Token], start: Int, end: Int) raises -> Expr:
+    """ Parses tokens[start:end] as one complete expression."""
+    var sub = _sub_tokens(tokens, start, end)
+    var p = 0
+    var e = parse_expr(sub, p)
+    if p < len(sub) and sub[p].token_type != TK_EOF:
+        raise _syntax_error(sub, p)
+    return e^
+
+
+def type_affinity_of(decl_type: String) -> Int:
+    """ SQLite column affinity rules (NUMERIC and untyped columns map to TEXT here)."""
+    var up = decl_type.upper()
+    if "INT" in up:
+        return SQLITE_INTEGER
+    if "CHAR" in up or "CLOB" in up or "TEXT" in up:
+        return SQLITE_TEXT
+    if "BLOB" in up:
+        return SQLITE_BLOB
+    if "REAL" in up or "FLOA" in up or "DOUB" in up:
+        return SQLITE_FLOAT
+    return SQLITE_TEXT
+
+
+def is_known_collation(name: String) -> Bool:
+    return nocase_compare(name, "BINARY") == 0 or nocase_compare(name, "NOCASE") == 0 or nocase_compare(name, "RTRIM") == 0
+
+
+def _parse_collation(tokens: List[Token], mut pos: Int) raises -> String:
+    """ Parses the name after COLLATE (tokens[pos] is the name)."""
+    if pos >= len(tokens) or not _is_name_token(tokens[pos]):
+        raise _syntax_error(tokens, pos)
+    var c = tokens[pos].text
+    pos += 1
+    if not is_known_collation(c):
+        raise Error("no such collation sequence: " + c)
+    return c.upper()
+
+
+def _skip_conflict_clause(tokens: List[Token], mut pos: Int):
+    if tokens[pos].token_type == TK_ON and _is_word(tokens, pos + 1, "CONFLICT"):
+        pos += 3
+
+
+def _is_column_constraint_start(tokens: List[Token], pos: Int) -> Bool:
+    var tt = tokens[pos].token_type
+    if tt == TK_PRIMARY or tt == TK_NOT or tt == TK_NULL or tt == TK_UNIQUE or tt == TK_DEFAULT or tt == TK_AS:
+        return True
+    return (
+        _is_word(tokens, pos, "CONSTRAINT") or _is_word(tokens, pos, "CHECK") or _is_word(tokens, pos, "COLLATE")
+        or _is_word(tokens, pos, "REFERENCES") or _is_word(tokens, pos, "GENERATED")
+    )
+
+
+def _skip_foreign_key_clause(tokens: List[Token], mut pos: Int) raises:
+    """ Skips `REFERENCES tbl [(cols)] [ON DELETE|UPDATE action] [MATCH x] [[NOT] DEFERRABLE ...]`."""
+    pos += 1  # REFERENCES
+    _ = _parse_object_name(tokens, pos)
+    if pos < len(tokens) and tokens[pos].token_type == TK_LP:
+        _skip_balanced(tokens, pos)
+    while pos < len(tokens):
+        if tokens[pos].token_type == TK_ON and (tokens[pos + 1].token_type == TK_DELETE or tokens[pos + 1].token_type == TK_UPDATE):
+            pos += 2
+            if tokens[pos].token_type == TK_SET:
+                pos += 2  # SET NULL | SET DEFAULT
+            elif _is_word(tokens, pos, "NO"):
+                pos += 2  # NO ACTION
+            else:
+                pos += 1  # CASCADE | RESTRICT
+        elif _is_word(tokens, pos, "MATCH"):
+            pos += 2
+        elif tokens[pos].token_type == TK_NOT and _is_word(tokens, pos + 1, "DEFERRABLE"):
+            pos += 2
+            if _is_word(tokens, pos, "INITIALLY"):
+                pos += 2
+        elif _is_word(tokens, pos, "DEFERRABLE"):
+            pos += 1
+            if _is_word(tokens, pos, "INITIALLY"):
+                pos += 2
+        else:
+            return
+
+
+def _parse_check(tokens: List[Token], mut pos: Int, mut ct: CreateTableStmt) raises:
+    """ Parses `CHECK ( expr )` with tokens[pos] at CHECK."""
+    pos += 1
+    if pos >= len(tokens) or tokens[pos].token_type != TK_LP:
+        raise _syntax_error(tokens, pos)
+    var start = pos
+    _skip_balanced(tokens, pos)
+    ct.check_exprs.append(_parse_expr_range(tokens, start + 1, pos - 1))
+
+
+def _parse_indexed_names(tokens: List[Token], mut pos: Int, mut cols: List[String], mut colls: List[String]) raises:
+    """ Parses `( name [COLLATE c] [ASC|DESC], ... )` used by PRIMARY KEY / UNIQUE table constraints."""
+    if pos >= len(tokens) or tokens[pos].token_type != TK_LP:
+        raise _syntax_error(tokens, pos)
+    pos += 1
+    while True:
+        if pos >= len(tokens) or not _is_name_token(tokens[pos]):
+            raise _syntax_error(tokens, pos)
+        cols.append(tokens[pos].text)
+        pos += 1
+        var coll = String()
+        if _is_word(tokens, pos, "COLLATE"):
+            pos += 1
+            coll = _parse_collation(tokens, pos)
+        colls.append(coll)
+        if tokens[pos].token_type == TK_ASC or tokens[pos].token_type == TK_DESC:
+            pos += 1
+        if _is_word(tokens, pos, "AUTOINCREMENT"):
+            pos += 1
+        if tokens[pos].token_type == TK_COMMA:
+            pos += 1
+            continue
+        if tokens[pos].token_type == TK_RP:
+            pos += 1
+            return
+        raise _syntax_error(tokens, pos)
+
+
+def _parse_default(tokens: List[Token], mut pos: Int, mut col: ColumnDef) raises:
+    """ Parses the value after DEFAULT (tokens[pos] is the first token of the value)."""
+    col.has_default = True
+    var t = tokens[pos]
+    if t.token_type == TK_STRING:
+        col.default_value = Value.of_text(t.text)
+        pos += 1
+    elif t.token_type == TK_INTEGER:
+        col.default_value = Value.of_int(Int64(atol(t.text)))
+        pos += 1
+    elif t.token_type == TK_FLOAT:
+        col.default_value = Value.of_float(Float64(atof(t.text)))
+        pos += 1
+    elif t.token_type == TK_NULL:
+        col.default_value = Value.of_null()
+        pos += 1
+    elif (t.token_type == TK_PLUS or t.token_type == TK_MINUS) and pos + 1 < len(tokens) and (tokens[pos + 1].token_type == TK_INTEGER or tokens[pos + 1].token_type == TK_FLOAT):
+        var num = tokens[pos + 1].text
+        if t.token_type == TK_MINUS:
+            num = "-" + num
+        if tokens[pos + 1].token_type == TK_INTEGER:
+            col.default_value = Value.of_int(Int64(atol(num)))
+        else:
+            col.default_value = Value.of_float(Float64(atof(num)))
+        pos += 2
+    elif t.token_type == TK_LP:
+        var start = pos
+        _skip_balanced(tokens, pos)
+        col.default_expr_sql = tokens_to_sql(tokens, start, pos)
+    elif _is_word(tokens, pos, "TRUE"):
+        col.default_value = Value.of_int(1)
+        pos += 1
+    elif _is_word(tokens, pos, "FALSE"):
+        col.default_value = Value.of_int(0)
+        pos += 1
+    elif t.token_type == TK_BLOB or _is_name_token(t):
+        # CURRENT_TIMESTAMP / CURRENT_DATE / CURRENT_TIME / X'..' / bare identifier
+        col.default_expr_sql = tokens_to_sql(tokens, pos, pos + 1)
+        pos += 1
+    else:
+        raise _syntax_error(tokens, pos)
+
+
+def _parse_column_def(tokens: List[Token], mut pos: Int, mut ct: CreateTableStmt) raises -> ColumnDef:
+    """ Parses one column definition (name, optional type name, column constraints)."""
+    if not _is_name_token(tokens[pos]):
+        raise _syntax_error(tokens, pos)
+    var col = ColumnDef(tokens[pos].text, SQLITE_TEXT)
+    pos += 1
+
+    # Type name: one or more words, optionally followed by (n) or (n, m)
+    var decl = String()
+    while pos < len(tokens) and tokens[pos].token_type != TK_COMMA and tokens[pos].token_type != TK_RP and tokens[pos].token_type != TK_LP and tokens[pos].token_type != TK_EOF and not _is_column_constraint_start(tokens, pos):
+        if not _is_name_token(tokens[pos]):
+            raise _syntax_error(tokens, pos)
+        if decl != "":
+            decl += " "
+        decl += tokens[pos].text
+        pos += 1
+    if decl != "" and tokens[pos].token_type == TK_LP:
+        var start = pos
+        _skip_balanced(tokens, pos)
+        decl += tokens_to_sql(tokens, start, pos)
+    col.decl_type = decl
+    col.type_affinity = type_affinity_of(decl)
+
+    # Column constraints
+    while pos < len(tokens) and tokens[pos].token_type != TK_COMMA and tokens[pos].token_type != TK_RP and tokens[pos].token_type != TK_EOF:
+        if _is_word(tokens, pos, "CONSTRAINT"):
+            pos += 2
+        elif tokens[pos].token_type == TK_PRIMARY:
+            if tokens[pos + 1].token_type != TK_KEY:
+                raise _syntax_error(tokens, pos + 1)
+            pos += 2
+            for c in range(len(ct.columns)):
+                if ct.columns[c].is_primary_key:
+                    raise Error("table \"" + ct.table_name + "\" has more than one primary key")
+            col.is_primary_key = True
+            ct.pk_from_column = True
+            if tokens[pos].token_type == TK_DESC:
+                ct.pk_col_level_desc = True
+                pos += 1
+            elif tokens[pos].token_type == TK_ASC:
+                pos += 1
+            _skip_conflict_clause(tokens, pos)
+            if _is_word(tokens, pos, "AUTOINCREMENT"):
+                ct.autoincrement = True
+                pos += 1
+            var pk_cols = List[String]()
+            pk_cols.append(col.name)
+            var pk_colls = List[String]()
+            pk_colls.append(String())
+            ct.cand_cols.append(pk_cols^)
+            ct.cand_colls.append(pk_colls^)
+            ct.cand_is_pk.append(True)
+        elif tokens[pos].token_type == TK_NOT:
+            if tokens[pos + 1].token_type != TK_NULL:
+                raise _syntax_error(tokens, pos + 1)
+            col.not_null = True
+            pos += 2
+            _skip_conflict_clause(tokens, pos)
+        elif tokens[pos].token_type == TK_NULL:
+            pos += 1
+            _skip_conflict_clause(tokens, pos)
+        elif tokens[pos].token_type == TK_UNIQUE:
+            pos += 1
+            _skip_conflict_clause(tokens, pos)
+            var u_cols = List[String]()
+            u_cols.append(col.name)
+            var u_colls = List[String]()
+            u_colls.append(String())
+            ct.cand_cols.append(u_cols^)
+            ct.cand_colls.append(u_colls^)
+            ct.cand_is_pk.append(False)
+        elif _is_word(tokens, pos, "CHECK"):
+            _parse_check(tokens, pos, ct)
+        elif tokens[pos].token_type == TK_DEFAULT:
+            pos += 1
+            _parse_default(tokens, pos, col)
+        elif _is_word(tokens, pos, "COLLATE"):
+            pos += 1
+            col.collation = _parse_collation(tokens, pos)
+        elif _is_word(tokens, pos, "REFERENCES"):
+            _skip_foreign_key_clause(tokens, pos)
+        elif _is_word(tokens, pos, "GENERATED") or tokens[pos].token_type == TK_AS:
+            ct.has_generated = True
+            if _is_word(tokens, pos, "GENERATED"):
+                pos += 2  # GENERATED ALWAYS
+            pos += 1  # AS
+            if tokens[pos].token_type != TK_LP:
+                raise _syntax_error(tokens, pos)
+            _skip_balanced(tokens, pos)
+            if _is_word(tokens, pos, "STORED") or _is_word(tokens, pos, "VIRTUAL"):
+                pos += 1
+        else:
+            raise _syntax_error(tokens, pos)
+    return col^
+
+
+def _finalize_create_table(mut ct: CreateTableStmt) raises:
+    """ Resolves the rowid alias column and derives sqlite_autoindex_* indexes like SQLite does."""
+    if len(ct.columns) == 0:
+        raise Error("table " + ct.table_name + " has no columns")
+    var pk_count = 0
+    var pk_idx = -1
+    for c in range(len(ct.columns)):
+        if ct.columns[c].is_primary_key:
+            pk_count += 1
+            pk_idx = c
+    var alias_idx = -1
+    if not ct.without_rowid and pk_count == 1:
+        if ct.columns[pk_idx].decl_type.upper() == "INTEGER" and not (ct.pk_from_column and ct.pk_col_level_desc):
+            alias_idx = pk_idx
+            ct.columns[pk_idx].is_rowid_alias = True
+    if ct.autoincrement and alias_idx < 0:
+        raise Error("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")
+
+    var n_auto = 0
+    for k in range(len(ct.cand_cols)):
+        if ct.cand_is_pk[k] and alias_idx >= 0:
+            continue
+        var cols = ct.cand_cols[k].copy()
+        var colls = ct.cand_colls[k].copy()
+        for i in range(len(colls)):
+            if colls[i] == "":
+                for c in range(len(ct.columns)):
+                    if nocase_compare(ct.columns[c].name, cols[i]) == 0:
+                        colls[i] = ct.columns[c].collation
+        # SQLite skips a constraint index identical to one already created for this table
+        var dup = False
+        for a in range(len(ct.auto_indexes)):
+            var other = ct.auto_indexes[a]
+            if len(other.columns) != len(cols):
+                continue
+            var same = True
+            for i in range(len(cols)):
+                if nocase_compare(other.columns[i], cols[i]) != 0 or nocase_compare(other.collations[i], colls[i]) != 0:
+                    same = False
+                    break
+            if same:
+                dup = True
+                break
+        if dup:
+            continue
+        n_auto += 1
+        var idx = IndexDef("sqlite_autoindex_" + ct.table_name + "_" + String(n_auto), ct.table_name, True, -1)
+        idx.columns = cols^
+        idx.collations = colls^
+        idx.is_auto = True
+        ct.auto_indexes.append(idx^)
+
+
+def _parse_create_table_body(tokens: List[Token], mut pos: Int, mut ct: CreateTableStmt) raises:
+    """ Parses `( column-def | table-constraint , ... ) [table-options]`."""
+    if pos >= len(tokens) or tokens[pos].token_type != TK_LP:
+        if tokens[pos].token_type == TK_AS:
+            raise Error("CREATE TABLE ... AS SELECT is not supported")
+        raise _syntax_error(tokens, pos)
+    pos += 1
+    var seen_table_constraint = False
+    while True:
+        if pos >= len(tokens) or tokens[pos].token_type == TK_EOF:
+            raise Error("incomplete input")
+        if _is_word(tokens, pos, "CONSTRAINT"):
+            pos += 2
+        var tt = tokens[pos].token_type
+        if tt == TK_PRIMARY:
+            seen_table_constraint = True
+            if tokens[pos + 1].token_type != TK_KEY:
+                raise _syntax_error(tokens, pos + 1)
+            pos += 2
+            for c in range(len(ct.columns)):
+                if ct.columns[c].is_primary_key:
+                    raise Error("table \"" + ct.table_name + "\" has more than one primary key")
+            var cols = List[String]()
+            var colls = List[String]()
+            _parse_indexed_names(tokens, pos, cols, colls)
+            _skip_conflict_clause(tokens, pos)
+            for i in range(len(cols)):
+                var found = False
+                for c in range(len(ct.columns)):
+                    if nocase_compare(ct.columns[c].name, cols[i]) == 0:
+                        ct.columns[c].is_primary_key = True
+                        found = True
+                if not found:
+                    raise Error("no such column: " + cols[i])
+            ct.cand_cols.append(cols^)
+            ct.cand_colls.append(colls^)
+            ct.cand_is_pk.append(True)
+        elif tt == TK_UNIQUE:
+            seen_table_constraint = True
+            pos += 1
+            var cols = List[String]()
+            var colls = List[String]()
+            _parse_indexed_names(tokens, pos, cols, colls)
+            _skip_conflict_clause(tokens, pos)
+            ct.cand_cols.append(cols^)
+            ct.cand_colls.append(colls^)
+            ct.cand_is_pk.append(False)
+        elif _is_word(tokens, pos, "CHECK"):
+            seen_table_constraint = True
+            _parse_check(tokens, pos, ct)
+        elif _is_word(tokens, pos, "FOREIGN"):
+            seen_table_constraint = True
+            pos += 2  # FOREIGN KEY
+            if tokens[pos].token_type != TK_LP:
+                raise _syntax_error(tokens, pos)
+            _skip_balanced(tokens, pos)
+            if not _is_word(tokens, pos, "REFERENCES"):
+                raise _syntax_error(tokens, pos)
+            _skip_foreign_key_clause(tokens, pos)
+        else:
+            if seen_table_constraint:
+                raise _syntax_error(tokens, pos)
+            ct.columns.append(_parse_column_def(tokens, pos, ct))
+
+        if tokens[pos].token_type == TK_COMMA:
+            pos += 1
+            continue
+        if tokens[pos].token_type == TK_RP:
+            pos += 1
+            break
+        raise _syntax_error(tokens, pos)
+
+    # Table options: WITHOUT ROWID, STRICT
+    while pos < len(tokens) and tokens[pos].token_type != TK_EOF and tokens[pos].token_type != TK_SEMI:
+        if _is_word(tokens, pos, "WITHOUT") and _is_word(tokens, pos + 1, "ROWID"):
+            ct.without_rowid = True
+            pos += 2
+        elif _is_word(tokens, pos, "STRICT"):
+            pos += 1
+        elif tokens[pos].token_type == TK_COMMA:
+            pos += 1
+        else:
+            raise _syntax_error(tokens, pos)
+    _finalize_create_table(ct)
+
+
+def _parse_create_index_body(tokens: List[Token], mut pos: Int, mut ci: CreateIndexStmt) raises:
+    """ Parses `( indexed-column, ... ) [WHERE expr]`; indexed columns may be expressions."""
+    if pos >= len(tokens) or tokens[pos].token_type != TK_LP:
+        raise _syntax_error(tokens, pos)
+    pos += 1
+    while True:
+        # Find the end of this item at depth 0
+        var start = pos
+        var depth = 0
+        while pos < len(tokens) and tokens[pos].token_type != TK_EOF:
+            var tt = tokens[pos].token_type
+            if tt == TK_LP:
+                depth += 1
+            elif tt == TK_RP:
+                if depth == 0:
+                    break
+                depth -= 1
+            elif tt == TK_COMMA and depth == 0:
+                break
+            pos += 1
+        if pos >= len(tokens) or tokens[pos].token_type == TK_EOF:
+            raise Error("incomplete input")
+        var end = pos
+        var is_desc = False
+        if end - 1 > start and (tokens[end - 1].token_type == TK_ASC or tokens[end - 1].token_type == TK_DESC):
+            is_desc = tokens[end - 1].token_type == TK_DESC
+            end -= 1
+        var coll = String()
+        if end - 2 > start and _is_word(tokens, end - 2, "COLLATE"):
+            var cp = end - 1
+            coll = _parse_collation(tokens, cp)
+            end -= 2
+        if end <= start:
+            raise _syntax_error(tokens, start)
+        var e = _parse_expr_range(tokens, start, end)
+        if e.kind == EXPR_COLUMN:
+            var cname = e.col_name
+            var cb = cname.as_bytes()
+            for k in range(len(cb) - 1, -1, -1):
+                if cb[k] == 46:  # strip `tbl.` qualifier
+                    var tail = String(StringSlice(unsafe_from_utf8=cb[k + 1:len(cb)]))
+                    cname = tail
+                    break
+            ci.columns.append(cname)
+        else:
+            ci.columns.append("")
+        ci.col_exprs.append(e^)
+        ci.collations.append(coll)
+        ci.descs.append(is_desc)
+        if tokens[pos].token_type == TK_COMMA:
+            pos += 1
+            continue
+        pos += 1  # ')'
+        break
+    if pos < len(tokens) and tokens[pos].token_type == TK_WHERE:
+        pos += 1
+        var w_start = pos
+        while pos < len(tokens) and tokens[pos].token_type != TK_EOF and tokens[pos].token_type != TK_SEMI:
+            pos += 1
+        ci.where_expr.append(_parse_expr_range(tokens, w_start, pos))
+
+
 def parse_sql(tokens: List[Token]) raises -> ASTStatement:
     """ Parses a complete tokenized SQL statement into an ASTStatement."""
     if len(tokens) == 0 or tokens[0].token_type == TK_EOF:
@@ -1498,15 +2158,14 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
         pos += 1
         if pos < len(tokens) and tokens[pos].token_type == TK_INTO:
             pos += 1
-        var tbl_name = String()
-        if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-            tbl_name = tokens[pos].text
-            pos += 1
+        var tbl_name = _parse_object_name(tokens, pos)
         var insert = InsertStmt(tbl_name)
 
         if pos < len(tokens) and tokens[pos].token_type == TK_LP:
             pos += 1
-            while pos < len(tokens) and tokens[pos].token_type == TK_ID:
+            while True:
+                if pos >= len(tokens) or not _is_name_token(tokens[pos]):
+                    raise _syntax_error(tokens, pos)
                 insert.columns.append(tokens[pos].text)
                 pos += 1
                 if pos < len(tokens) and tokens[pos].token_type == TK_COMMA:
@@ -1514,6 +2173,8 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
                 elif pos < len(tokens) and tokens[pos].token_type == TK_RP:
                     pos += 1
                     break
+                else:
+                    raise _syntax_error(tokens, pos)
 
         if pos < len(tokens) and tokens[pos].token_type == TK_VALUES:
             pos += 1
@@ -1527,6 +2188,22 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
                     break
             if pos < len(tokens) and tokens[pos].token_type == TK_RP:
                 pos += 1
+            # Multi-row VALUES: (...), (...), ...
+            while pos + 1 < len(tokens) and tokens[pos].token_type == TK_COMMA and tokens[pos + 1].token_type == TK_LP:
+                pos += 2
+                var row = List[Expr]()
+                while pos < len(tokens) and tokens[pos].token_type != TK_RP and tokens[pos].token_type != TK_EOF:
+                    row.append(parse_expr(tokens, pos))
+                    if pos < len(tokens) and tokens[pos].token_type == TK_COMMA:
+                        pos += 1
+                    else:
+                        break
+                if pos >= len(tokens) or tokens[pos].token_type != TK_RP:
+                    raise _syntax_error(tokens, pos)
+                pos += 1
+                if len(row) != len(insert.values):
+                    raise Error("all VALUES must have the same number of terms")
+                insert.extra_rows.append(row^)
 
         elif pos < len(tokens) and tokens[pos].token_type == TK_SELECT:
             var sub_tokens = List[Token]()
@@ -1543,18 +2220,19 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
     # 3. UPDATE
     if first_type == TK_UPDATE:
         pos += 1
-        var tbl_name = String()
-        if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-            tbl_name = tokens[pos].text
-            pos += 1
+        var tbl_name = _parse_object_name(tokens, pos)
         var update = UpdateStmt(tbl_name)
         if pos < len(tokens) and tokens[pos].token_type == TK_SET:
             pos += 1
-        while pos < len(tokens) and tokens[pos].token_type == TK_ID:
+        else:
+            raise _syntax_error(tokens, pos)
+        while pos < len(tokens) and _is_name_token(tokens[pos]):
             var col_name = tokens[pos].text
             pos += 1
             if pos < len(tokens) and tokens[pos].token_type == TK_EQ:
                 pos += 1
+            else:
+                raise _syntax_error(tokens, pos)
             var val_expr = parse_expr(tokens, pos)
             update.assignments.append(UpdateAssignment(col_name, val_expr))
             if pos < len(tokens) and tokens[pos].token_type == TK_COMMA:
@@ -1591,6 +2269,10 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
     # 5. CREATE
     if first_type == TK_CREATE:
         pos += 1
+        var is_temp = False
+        if _is_word(tokens, pos, "TEMP") or _is_word(tokens, pos, "TEMPORARY"):
+            is_temp = True
+            pos += 1
         var is_unique_idx = False
         if pos < len(tokens) and tokens[pos].token_type == TK_UNIQUE:
             is_unique_idx = True
@@ -1637,106 +2319,48 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
 
         if pos < len(tokens) and tokens[pos].token_type == TK_TABLE:
             pos += 1
-            var tbl_name = String()
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                tbl_name = tokens[pos].text
-                pos += 1
+            var if_not_exists = _skip_if_not_exists(tokens, pos)
+            var tbl_name = _parse_object_name(tokens, pos)
             var create_tbl = CreateTableStmt(tbl_name)
-
-            if pos < len(tokens) and tokens[pos].token_type == TK_LP:
-                pos += 1
-                while pos < len(tokens) and tokens[pos].token_type != TK_RP and tokens[pos].token_type != TK_SEMI and tokens[pos].token_type != TK_EOF:
-                    if tokens[pos].token_type == TK_ID or tokens[pos].token_type == TK_PRIMARY:
-                        var col_name = tokens[pos].text
-                        pos += 1
-                        var col_type = SQLITE_TEXT
-                        var is_pk = False
-                        var not_null = False
-                        var has_def = False
-                        var def_val = Value.of_null()
-
-                        while pos < len(tokens) and tokens[pos].token_type != TK_COMMA and tokens[pos].token_type != TK_RP:
-                            var t_text = tokens[pos].text
-                            if nocase_compare(t_text, "INTEGER") == 0 or nocase_compare(t_text, "INT") == 0:
-                                col_type = SQLITE_INTEGER
-                            elif nocase_compare(t_text, "REAL") == 0 or nocase_compare(t_text, "FLOAT") == 0:
-                                col_type = SQLITE_FLOAT
-                            elif nocase_compare(t_text, "TEXT") == 0 or nocase_compare(t_text, "VARCHAR") == 0:
-                                col_type = SQLITE_TEXT
-                            elif nocase_compare(t_text, "BLOB") == 0:
-                                col_type = SQLITE_BLOB
-                            elif tokens[pos].token_type == TK_PRIMARY:
-                                is_pk = True
-                            elif tokens[pos].token_type == TK_NOT:
-                                if pos + 1 < len(tokens) and tokens[pos + 1].token_type == TK_NULL:
-                                    not_null = True
-                                    pos += 1
-                            elif tokens[pos].token_type == TK_DEFAULT:
-                                pos += 1
-                                has_def = True
-                                if pos < len(tokens):
-                                    if tokens[pos].token_type == TK_STRING:
-                                        def_val = Value.of_text(tokens[pos].text)
-                                    elif tokens[pos].token_type == TK_INTEGER:
-                                        def_val = Value.of_int(Int64(atol(tokens[pos].text)))
-                                    elif tokens[pos].token_type == TK_FLOAT:
-                                        def_val = Value.of_float(Float64(atof(tokens[pos].text)))
-                            pos += 1
-
-                        create_tbl.columns.append(ColumnDef(col_name, col_type, is_pk, has_def, def_val, not_null))
-
-                    if pos < len(tokens) and tokens[pos].token_type == TK_COMMA:
-                        pos += 1
-                    else:
-                        break
-
+            create_tbl.if_not_exists = if_not_exists
+            create_tbl.is_temp = is_temp
+            _parse_create_table_body(tokens, pos, create_tbl)
             var res_stmt = ASTStatement(STMT_CREATE_TABLE)
             res_stmt.create_table_stmt.append(create_tbl^)
             return res_stmt^
 
         elif pos < len(tokens) and tokens[pos].token_type == TK_INDEX:
             pos += 1
-            var idx_name = String()
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                idx_name = tokens[pos].text
-                pos += 1
-            if pos < len(tokens) and tokens[pos].token_type == TK_FROM:
-                pos += 1
-            elif pos < len(tokens) and tokens[pos].text == "ON":
-                pos += 1
-            var tbl_name = String()
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                tbl_name = tokens[pos].text
-                pos += 1
+            var if_not_exists = _skip_if_not_exists(tokens, pos)
+            var idx_name = _parse_object_name(tokens, pos)
+            if pos >= len(tokens) or tokens[pos].token_type != TK_ON:
+                raise _syntax_error(tokens, pos)
+            pos += 1
+            var tbl_name = _parse_object_name(tokens, pos)
             var create_idx = CreateIndexStmt(idx_name, tbl_name, is_unique_idx)
-            if pos < len(tokens) and tokens[pos].token_type == TK_LP:
-                pos += 1
-                while pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                    create_idx.columns.append(tokens[pos].text)
-                    pos += 1
-                    if pos < len(tokens) and tokens[pos].token_type == TK_COMMA:
-                        pos += 1
-                    else:
-                        break
-
+            create_idx.if_not_exists = if_not_exists
+            _parse_create_index_body(tokens, pos, create_idx)
             var res_stmt = ASTStatement(STMT_CREATE_INDEX)
             res_stmt.create_index_stmt.append(create_idx^)
             return res_stmt^
 
         elif pos < len(tokens) and tokens[pos].token_type == TK_VIEW:
             pos += 1
-            var v_name = String()
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                v_name = tokens[pos].text
-                pos += 1
+            var if_not_exists = _skip_if_not_exists(tokens, pos)
+            var v_name = _parse_object_name(tokens, pos)
+            if pos < len(tokens) and tokens[pos].token_type == TK_LP:
+                _skip_balanced(tokens, pos)  # optional column-name list
             if pos < len(tokens) and tokens[pos].token_type == TK_AS:
                 pos += 1
+            else:
+                raise _syntax_error(tokens, pos)
             var view_tokens = List[Token]()
             for s in range(pos, len(tokens)):
                 view_tokens.append(tokens[s].copy())
             var sub_ast = parse_sql(view_tokens)
             var res_stmt = ASTStatement(STMT_CREATE_VIEW)
             var cv = CreateViewStmt(v_name)
+            cv.if_not_exists = if_not_exists
             if len(sub_ast.select_stmt) > 0:
                 cv.select_stmt.append(sub_ast.select_stmt[0].copy())
             res_stmt.create_view_stmt.append(cv^)
@@ -1744,10 +2368,8 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
 
         elif pos < len(tokens) and tokens[pos].token_type == TK_TRIGGER:
             pos += 1
-            var trg_name = String()
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                trg_name = tokens[pos].text
-                pos += 1
+            var if_not_exists = _skip_if_not_exists(tokens, pos)
+            var trg_name = _parse_object_name(tokens, pos)
             var timing = TRIGGER_AFTER
             if pos < len(tokens) and tokens[pos].token_type == TK_BEFORE:
                 timing = TRIGGER_BEFORE
@@ -1789,36 +2411,35 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
                 action_str += t_text
                 pos += 1
             var res_stmt = ASTStatement(STMT_CREATE_TRIGGER)
-            res_stmt.create_trigger_stmt.append(CreateTriggerStmt(trg_name, timing, ev_type, target_tbl, action_str))
+            res_stmt.create_trigger_stmt.append(CreateTriggerStmt(trg_name, timing, ev_type, target_tbl, action_str, if_not_exists))
             return res_stmt^
+        raise _syntax_error(tokens, pos)
 
     # 6. DROP
     if first_type == TK_DROP:
         pos += 1
-        if pos < len(tokens) and tokens[pos].token_type == TK_INDEX:
-            pos += 1
-            var idx_name = String()
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                idx_name = tokens[pos].text
-            var res_stmt = ASTStatement(STMT_DROP_INDEX)
-            res_stmt.drop_index_stmt.append(DropIndexStmt(idx_name))
-            return res_stmt^
+        var kind: Int
+        if pos < len(tokens) and tokens[pos].token_type == TK_TABLE:
+            kind = STMT_DROP_TABLE
+        elif pos < len(tokens) and tokens[pos].token_type == TK_INDEX:
+            kind = STMT_DROP_INDEX
         elif pos < len(tokens) and tokens[pos].token_type == TK_VIEW:
-            pos += 1
-            var v_name = String()
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                v_name = tokens[pos].text
-            var res_stmt = ASTStatement(STMT_DROP_VIEW)
-            res_stmt.drop_view_stmt.append(DropViewStmt(v_name))
-            return res_stmt^
+            kind = STMT_DROP_VIEW
         elif pos < len(tokens) and tokens[pos].token_type == TK_TRIGGER:
-            pos += 1
-            var t_name = String()
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                t_name = tokens[pos].text
-            var res_stmt = ASTStatement(STMT_DROP_TRIGGER)
-            res_stmt.drop_trigger_stmt.append(DropTriggerStmt(t_name))
-            return res_stmt^
+            kind = STMT_DROP_TRIGGER
+        else:
+            raise _syntax_error(tokens, pos)
+        pos += 1
+        var if_exists = _skip_if_exists(tokens, pos)
+        var obj_name = _parse_object_name(tokens, pos)
+        var res_stmt = ASTStatement(kind)
+        if kind == STMT_DROP_TABLE or kind == STMT_DROP_INDEX:
+            res_stmt.drop_index_stmt.append(DropIndexStmt(obj_name, if_exists))
+        elif kind == STMT_DROP_VIEW:
+            res_stmt.drop_view_stmt.append(DropViewStmt(obj_name, if_exists))
+        else:
+            res_stmt.drop_trigger_stmt.append(DropTriggerStmt(obj_name, if_exists))
+        return res_stmt^
 
     # 7. Transactions
     if first_type == TK_BEGIN:
@@ -1892,33 +2513,25 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
         pos += 1
         if pos < len(tokens) and tokens[pos].token_type == TK_TABLE:
             pos += 1
-        var tbl_name = String()
-        if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-            tbl_name = tokens[pos].text
-            pos += 1
+        var tbl_name = _parse_object_name(tokens, pos)
 
         if pos < len(tokens) and tokens[pos].token_type == TK_RENAME:
             pos += 1
             if pos < len(tokens) and tokens[pos].token_type == TK_TO:
                 pos += 1
-                var new_tbl = String()
-                if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                    new_tbl = tokens[pos].text
+                var new_tbl = _parse_object_name(tokens, pos)
                 var res_stmt = ASTStatement(STMT_ALTER_TABLE)
                 res_stmt.alter_table_stmt.append(AlterTableStmt(ALTER_RENAME_TABLE, tbl_name, new_tbl))
                 return res_stmt^
             elif pos < len(tokens) and (tokens[pos].token_type == TK_COLUMN or tokens[pos].token_type == TK_ID):
                 if tokens[pos].token_type == TK_COLUMN:
                     pos += 1
-                var old_col = String()
-                if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                    old_col = tokens[pos].text
-                    pos += 1
+                var old_col = _parse_object_name(tokens, pos)
                 if pos < len(tokens) and tokens[pos].token_type == TK_TO:
                     pos += 1
-                var new_col = String()
-                if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                    new_col = tokens[pos].text
+                else:
+                    raise _syntax_error(tokens, pos)
+                var new_col = _parse_object_name(tokens, pos)
                 var res_stmt = ASTStatement(STMT_ALTER_TABLE)
                 var alt = AlterTableStmt(ALTER_RENAME_COLUMN, tbl_name, old_col + ":" + new_col)
                 res_stmt.alter_table_stmt.append(alt^)
@@ -1928,38 +2541,23 @@ def parse_sql(tokens: List[Token]) raises -> ASTStatement:
             pos += 1
             if pos < len(tokens) and tokens[pos].token_type == TK_COLUMN:
                 pos += 1
-            var col_name = String()
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                col_name = tokens[pos].text
-                pos += 1
-            var col_type = SQLITE_TEXT
-            if pos < len(tokens) and tokens[pos].token_type == TK_ID:
-                var tname = tokens[pos].text
-                if nocase_compare(tname, "INT") == 0 or nocase_compare(tname, "INTEGER") == 0:
-                    col_type = SQLITE_INTEGER
-                elif nocase_compare(tname, "REAL") == 0 or nocase_compare(tname, "FLOAT") == 0:
-                    col_type = SQLITE_FLOAT
-                elif nocase_compare(tname, "BLOB") == 0:
-                    col_type = SQLITE_BLOB
-                pos += 1
-            var is_pk = False
-            var has_def = False
-            var def_val = Value.of_null()
-            while pos < len(tokens) and tokens[pos].token_type != TK_SEMI and tokens[pos].token_type != TK_EOF:
-                if tokens[pos].token_type == TK_DEFAULT:
-                    pos += 1
-                    has_def = True
-                    if pos < len(tokens):
-                        if tokens[pos].token_type == TK_STRING:
-                            def_val = Value.of_text(tokens[pos].text)
-                        elif tokens[pos].token_type == TK_INTEGER:
-                            def_val = Value.of_int(Int64(atol(tokens[pos].text)))
-                        elif tokens[pos].token_type == TK_FLOAT:
-                            def_val = Value.of_float(Float64(atof(tokens[pos].text)))
-                pos += 1
+            var scratch = CreateTableStmt(tbl_name)
+            var col = _parse_column_def(tokens, pos, scratch)
+            if pos < len(tokens) and tokens[pos].token_type != TK_EOF and tokens[pos].token_type != TK_SEMI:
+                raise _syntax_error(tokens, pos)
+            if col.is_primary_key:
+                raise Error("Cannot add a PRIMARY KEY column")
+            if len(scratch.cand_cols) > 0:
+                raise Error("Cannot add a UNIQUE column")
+            if scratch.has_generated:
+                raise Error("cannot add a generated column")
+            if col.not_null and (not col.has_default or (col.default_value.is_null() and col.default_expr_sql == "")):
+                raise Error("Cannot add a NOT NULL column with default value NULL")
+            if len(scratch.check_exprs) > 0:
+                raise Error("ALTER TABLE ADD COLUMN with a CHECK constraint is not supported")
             var res_stmt = ASTStatement(STMT_ALTER_TABLE)
             var alt = AlterTableStmt(ALTER_ADD_COLUMN, tbl_name)
-            alt.column_def.append(ColumnDef(col_name, col_type, is_pk, has_def, def_val))
+            alt.column_def.append(col^)
             res_stmt.alter_table_stmt.append(alt^)
             return res_stmt^
 

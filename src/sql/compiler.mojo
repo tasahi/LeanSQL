@@ -102,6 +102,8 @@ def eval_expr_row( expr: Expr, row: Row, col_names: List[String],
             if nocase_compare(alias_names[a], name) == 0:
                 if a < len(alias_exprs):
                     return eval_expr_row(alias_exprs[a], row, col_names, alias_names, alias_exprs, fn_registry)
+        if expr.op == "dq":
+            return Value.of_text(name)  # "..." with no matching column is a string literal
         return Value.of_null()
 
     elif k == EXPR_STAR:

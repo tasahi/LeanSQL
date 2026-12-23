@@ -10,6 +10,13 @@ from src.core.types import *
 from src.engine.row import Value, Row
 from src.engine.schema import SchemaCatalog, TableDef, IndexDef, ColumnDef
 from src.storage.btree import MemBTree, BTreeCursor
+from src.storage.index_btree import (
+    IndexEntry,
+    sort_index_entries,
+    find_duplicate_key,
+    encode_index_payload,
+    write_index_btree,
+)
 from src.storage.record import encode_record, decode_record
 from src.storage.page_header import DbHeader, SQLITE_FILE_HEADER_MAGIC
 from src.storage.btree_cell import (
@@ -70,6 +77,8 @@ from src.sql.parser import (
     STMT_DROP_TRIGGER,
     STMT_CREATE_VIRTUAL_TABLE,
     CreateVirtualTableStmt,
+    STMT_DROP_TABLE,
+    parse_expr,
     ALTER_RENAME_TABLE,
     ALTER_ADD_COLUMN,
     ALTER_RENAME_COLUMN,
@@ -86,6 +95,8 @@ from src.engine.schema import (
     ColumnDef,
     ViewDef,
     TriggerDef,
+    RawMasterRow,
+    quote_identifier,
     TRIGGER_BEFORE,
     TRIGGER_AFTER,
     TRIGGER_EVENT_INSERT,
@@ -93,6 +104,13 @@ from src.engine.schema import (
     TRIGGER_EVENT_DELETE,
 )
 from src.sql.compiler import eval_expr_row
+from src.sql.ddl_text import (
+    canonical_create_sql,
+    replace_create_name,
+    rename_identifier_in_sql,
+    add_column_to_create_sql,
+    alter_add_column_text,
+)
 from src.engine.functions import evaluate_scalar_func, FunctionRegistry, CustomScalarFunc
 from src.engine.vtab import (
     DynamicLibrary,
@@ -112,25 +130,34 @@ from src.vfs.journal import (
     JOURNAL_MODE_WAL,
     WalFrame,
     write_wal_file,
+    write_empty_shm,
     read_wal_frames,
+    write_rollback_journal,
+    journal_is_nonempty,
+    playback_hot_journal,
 )
+from std.ffi import external_call
 
 
 struct SavepointSnapshot(ImplicitlyCopyable, Copyable, Movable):
     var name: String
     var tables: List[MemBTree]
+    var schema: SchemaCatalog
 
-    def __init__(out self, name: String, tables: List[MemBTree]):
+    def __init__(out self, name: String, tables: List[MemBTree], schema: SchemaCatalog = SchemaCatalog()):
         self.name = name
         self.tables = tables.copy()
+        self.schema = schema.copy()
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
         self.tables = copy.tables.copy()
+        self.schema = copy.schema.copy()
 
     def __init__(out self, *, deinit move: Self):
         self.name = move.name^
         self.tables = move.tables^
+        self.schema = move.schema^
 
 
 struct Cursor(ImplicitlyCopyable, Copyable, Movable):
@@ -229,6 +256,13 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
     var loaded_extensions: List[DynamicLibrary]
     var file_change_counter: UInt32
     var journal_mode: Int
+    var tx_schema: SchemaCatalog  # schema snapshot taken at BEGIN
+    var tx_from_savepoint: Bool  # transaction was opened implicitly by SAVEPOINT
+    var dirty: Bool  # changes made inside a transaction, not yet written to disk
+    var open_error: String  # set when the file could not be opened; every statement fails with it
+    var read_only_reason: String  # set when the file uses features LeanSQL cannot write back faithfully
+    var schema_cookie: UInt32
+    var app_id: UInt32
 
     def __init__(out self, database: String = ":memory:"):
         self.database = database
@@ -245,11 +279,19 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         self.loaded_extensions = List[DynamicLibrary]()
         self.file_change_counter = 0
         self.journal_mode = JOURNAL_MODE_DELETE
+        self.tx_schema = SchemaCatalog()
+        self.tx_from_savepoint = False
+        self.dirty = False
+        self.open_error = ""
+        self.read_only_reason = ""
+        self.schema_cookie = 0
+        self.app_id = 0
         if self.database != ":memory:" and self.database != "":
             try:
                 self._load_from_disk()
-            except:
-                pass
+            except e:
+                # Never fall back to an empty database: a later write would overwrite the file.
+                self.open_error = String(e)
 
     def __init__(out self, *, copy: Self):
         self.database = copy.database
@@ -266,6 +308,13 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         self.loaded_extensions = copy.loaded_extensions.copy()
         self.file_change_counter = copy.file_change_counter
         self.journal_mode = copy.journal_mode
+        self.tx_schema = copy.tx_schema.copy()
+        self.tx_from_savepoint = copy.tx_from_savepoint
+        self.dirty = copy.dirty
+        self.open_error = copy.open_error
+        self.read_only_reason = copy.read_only_reason
+        self.schema_cookie = copy.schema_cookie
+        self.app_id = copy.app_id
 
     def __init__(out self, *, deinit move: Self):
         self.database = move.database^
@@ -282,6 +331,13 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         self.loaded_extensions = move.loaded_extensions^
         self.file_change_counter = move.file_change_counter
         self.journal_mode = move.journal_mode
+        self.tx_schema = move.tx_schema^
+        self.tx_from_savepoint = move.tx_from_savepoint
+        self.dirty = move.dirty
+        self.open_error = move.open_error^
+        self.read_only_reason = move.read_only_reason^
+        self.schema_cookie = move.schema_cookie
+        self.app_id = move.app_id
 
     def register_function(mut self, name: String, f: def(List[Value]) thin -> Value):
         """ Registers a custom scalar SQL function for execution."""
@@ -592,9 +648,8 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         if disk_cc != 0 and disk_cc != self.file_change_counter:
             self._load_from_disk()
 
-    def _save_to_disk(mut self) raises:
-        """ Persists schema and all B-tree table records to disk in standard SQLite 3 binary page format."""
-        if (
+    def _is_file_db(self) -> Bool:
+        return not (
             self.database == ":memory:"
             or self.database == ""
             or self.database.startswith("CREATE ")
@@ -603,209 +658,776 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
             or self.database.startswith("DELETE ")
             or self.database.startswith("SELECT ")
             or self.database.startswith("DROP ")
-        ):
+        )
+
+    def _check_open(self) raises:
+        if self.open_error != "":
+            raise Error(self.open_error)
+
+    def _check_writable(self) raises:
+        self._check_open()
+        if self.read_only_reason != "":
+            raise Error("attempt to write a readonly database: " + self.read_only_reason)
+
+    def _persist(mut self) raises:
+        """ Writes changes now in autocommit mode; inside a transaction defers them to COMMIT."""
+        if not self.autocommit_mode:
+            self.dirty = True
             return
-        var vfs = VFS()
-        var f = vfs.open_disk(self.database, read_only=False, create=True)
+        try:
+            self._save_to_disk()
+        except e:
+            # Keep memory consistent with disk: drop the change that could not be written.
+            if self._is_file_db():
+                try:
+                    self._load_from_disk()
+                except:
+                    pass
+            raise e^
+
+    # --- Row helpers -------------------------------------------------------------------
+
+    def _column_default(self, col: ColumnDef) raises -> Value:
+        """ Evaluates a column's DEFAULT (constant or expression)."""
+        if col.default_expr_sql == "":
+            return col.default_value.copy()
+        var up = col.default_expr_sql.upper()
+        if up == "CURRENT_TIMESTAMP" or up == "CURRENT_DATE" or up == "CURRENT_TIME":
+            return Value.of_text(_utc_now_text(up))
+        var toks = tokenize_sql(col.default_expr_sql)
+        var p = 0
+        var e = parse_expr(toks, p)
+        var empty_row = Row(List[Value](), List[String]())
+        return eval_expr_row(e, empty_row, List[String](), fn_registry=Optional(self.fn_registry.copy()))
+
+    def _full_row_values(self, tbl: TableDef, rowid: Int64, payload: List[UInt8]) raises -> List[Value]:
+        """ Decodes a record, padding columns added later by ALTER TABLE with their defaults and
+        filling the rowid alias (stored as NULL on disk) with the rowid."""
+        var vals = decode_record(payload)
+        while len(vals) < len(tbl.columns):
+            vals.append(self._column_default(tbl.columns[len(vals)]))
+        var alias = tbl.rowid_alias_index()
+        if alias >= 0:
+            vals[alias] = Value.of_int(rowid)
+        return vals^
+
+    def _col_names(self, tbl: TableDef) -> List[String]:
+        var names = List[String]()
+        for c in range(len(tbl.columns)):
+            names.append(tbl.columns[c].name)
+        return names^
+
+    def _coerce_rowid(self, v: Value, tbl: TableDef, col_idx: Int) raises -> Int64:
+        """ INTEGER PRIMARY KEY values must be integers (SQLite: 'datatype mismatch')."""
+        if v.type_tag == SQLITE_INTEGER:
+            return v.int_val
+        if v.type_tag == SQLITE_FLOAT:
+            var i = Int64(v.float_val)
+            if Float64(i) == v.float_val:
+                return i
+        if v.type_tag == SQLITE_TEXT:
+            var t = v.text_val.strip()
+            var b = t.as_bytes()
+            var ok = len(b) > 0
+            for k in range(len(b)):
+                if not ((b[k] >= 48 and b[k] <= 57) or (k == 0 and (b[k] == 45 or b[k] == 43))):
+                    ok = False
+                    break
+            if ok and not (len(b) == 1 and (b[0] == 45 or b[0] == 43)):
+                return Int64(atol(t))
+        raise Error("datatype mismatch: " + tbl.name + "." + tbl.columns[col_idx].name + " must be an integer")
+
+    def _next_rowid(self, t_idx: Int) -> Int64:
+        var tbl = self.schema.tables[t_idx]
+        var r = tbl.auto_rowid
+        var mx = self.tables[tbl.btree_idx].max_rowid()
+        if mx + 1 > r:
+            r = mx + 1
+        return r
+
+    def _assign_rowid(mut self, t_idx: Int, mut row_vals: List[Value]) raises -> Int64:
+        """ Applies rowid / INTEGER PRIMARY KEY semantics and returns the rowid for a new row."""
+        var tbl = self.schema.tables[t_idx]
+        while len(row_vals) < len(tbl.columns):
+            row_vals.append(Value.of_null())
+        var alias = tbl.rowid_alias_index()
+        var rowid: Int64
+        if alias >= 0 and not row_vals[alias].is_null():
+            rowid = self._coerce_rowid(row_vals[alias], tbl, alias)
+            row_vals[alias] = Value.of_int(rowid)
+            if self.tables[tbl.btree_idx].contains(rowid):
+                raise Error("UNIQUE constraint failed: " + tbl.name + "." + tbl.columns[alias].name)
+        else:
+            rowid = self._next_rowid(t_idx)
+            if alias >= 0:
+                row_vals[alias] = Value.of_int(rowid)
+        if rowid >= self.schema.tables[t_idx].auto_rowid:
+            self.schema.tables[t_idx].auto_rowid = rowid + 1
+        return rowid
+
+    # --- Index keys & constraint validation ----------------------------------------------
+
+    def _index_entries(
+            self,
+            tbl: TableDef,
+            idx: IndexDef,
+            mut entries: List[IndexEntry],
+            mut collations: List[String],
+            mut descs: List[Bool],
+        ) raises:
+        """ Computes the sorted index entries of `idx` over every row of `tbl`."""
+        var col_names = self._col_names(tbl)
+        var exprs = List[Expr]()
+        var col_pos = List[Int]()
+        var where_expr = List[Expr]()
+        var key_cols = idx.columns.copy()
+        var key_colls = idx.collations.copy()
+        if idx.sql != "":
+            var ast = parse_sql(tokenize_sql(idx.sql))
+            if len(ast.create_index_stmt) == 0:
+                raise Error("malformed index definition: " + idx.name)
+            var ci = ast.create_index_stmt[0].copy()
+            key_cols = ci.columns.copy()
+            key_colls = ci.collations.copy()
+            exprs = ci.col_exprs.copy()
+            for k in range(len(ci.descs)):
+                descs.append(ci.descs[k])
+            if len(ci.where_expr) > 0:
+                where_expr.append(ci.where_expr[0].copy())
+        else:
+            for _ in range(len(key_cols)):
+                descs.append(False)
+        for k in range(len(key_cols)):
+            var pos = -1
+            if key_cols[k] != "":
+                pos = tbl.find_column_index(key_cols[k])
+                if pos < 0:
+                    raise Error("no such column: " + key_cols[k])
+            col_pos.append(pos)
+            var coll = key_colls[k] if k < len(key_colls) else String()
+            if coll == "" and pos >= 0:
+                coll = tbl.columns[pos].collation
+            collations.append(coll)
+
+        var fn_reg = Optional(self.fn_registry.copy())
+        var bt = self.tables[tbl.btree_idx].copy()
+        for r in range(bt.cell_count()):
+            var cell = bt.get_cell(r)
+            var vals = self._full_row_values(tbl, cell.rowid, cell.payload)
+            var row = Row(vals, col_names)
+            if len(where_expr) > 0:
+                if not _is_true(eval_expr_row(where_expr[0], row, col_names, fn_registry=fn_reg)):
+                    continue
+            var keys = List[Value]()
+            for k in range(len(col_pos)):
+                if col_pos[k] >= 0:
+                    keys.append(vals[col_pos[k]].copy())
+                else:
+                    keys.append(eval_expr_row(exprs[k], row, col_names, fn_registry=fn_reg))
+            entries.append(IndexEntry(keys, cell.rowid))
+        sort_index_entries(entries, collations, descs)
+
+    def _unique_error(self, tbl: TableDef, idx: IndexDef) -> Error:
+        var msg = String("UNIQUE constraint failed: ")
+        for k in range(len(idx.columns)):
+            if idx.columns[k] == "":
+                return Error("UNIQUE constraint failed: index '" + idx.name + "'")
+            if k > 0:
+                msg += ", "
+            msg += tbl.name + "." + idx.columns[k]
+        return Error(msg)
+
+    def _check_unique_index(self, tbl: TableDef, idx: IndexDef) raises:
+        var entries = List[IndexEntry]()
+        var colls = List[String]()
+        var descs = List[Bool]()
+        self._index_entries(tbl, idx, entries, colls, descs)
+        if find_duplicate_key(entries, colls, descs) >= 0:
+            raise self._unique_error(tbl, idx)
+
+    def _validate_table(self, t_idx: Int, changed_rowids: List[Int64]) raises:
+        """ Enforces NOT NULL, CHECK and UNIQUE constraints after a modification.
+        SQLite's PRAGMA integrity_check reports violations of all three as corruption."""
+        var tbl = self.schema.tables[t_idx]
+        var col_names = self._col_names(tbl)
+        var check_exprs = List[Expr]()
+        if tbl.has_check:
+            var ast = parse_sql(tokenize_sql(tbl.to_sql()))
+            if len(ast.create_table_stmt) > 0:
+                check_exprs = ast.create_table_stmt[0].check_exprs.copy()
+        var fn_reg = Optional(self.fn_registry.copy())
+        for r in range(len(changed_rowids)):
+            var cell_opt = self.tables[tbl.btree_idx].find(changed_rowids[r])
+            if not cell_opt:
+                continue
+            var cell = cell_opt.value()
+            var vals = self._full_row_values(tbl, cell.rowid, cell.payload)
+            for c in range(len(tbl.columns)):
+                if tbl.columns[c].not_null and vals[c].is_null():
+                    raise Error("NOT NULL constraint failed: " + tbl.name + "." + tbl.columns[c].name)
+            if len(check_exprs) > 0:
+                var row = Row(vals, col_names)
+                for k in range(len(check_exprs)):
+                    var res = eval_expr_row(check_exprs[k], row, col_names, fn_registry=fn_reg)
+                    if not res.is_null() and not _is_true(res):
+                        raise Error("CHECK constraint failed: " + tbl.name)
+        if len(changed_rowids) == 0:
+            return
+        for a in range(len(tbl.auto_indexes)):
+            self._check_unique_index(tbl, tbl.auto_indexes[a])
+        for i in range(len(self.schema.indices)):
+            var idx = self.schema.indices[i]
+            if idx.is_unique and nocase_compare(idx.table_name, tbl.name) == 0:
+                self._check_unique_index(tbl, idx)
+
+    def _update_sqlite_sequence(mut self) raises:
+        """ Keeps sqlite_sequence (the AUTOINCREMENT high-water marks) in step with the tables."""
+        var seq_idx = self.schema.find_table_index("sqlite_sequence")
+        if seq_idx < 0:
+            return
+        var seq_bt_idx = self.schema.tables[seq_idx].btree_idx
+        var old = self.tables[seq_bt_idx].copy()
+        var new_bt = MemBTree()
+        var rid: Int64 = 1
+        for t in range(len(self.schema.tables)):
+            var tbl = self.schema.tables[t]
+            if not tbl.autoincrement:
+                continue
+            var seq = self.tables[tbl.btree_idx].max_rowid()
+            for r in range(old.cell_count()):
+                var vals = decode_record(old.get_cell(r).payload)
+                if len(vals) >= 2 and nocase_compare(vals[0].to_string(), tbl.name) == 0 and vals[1].to_int() > seq:
+                    seq = vals[1].to_int()
+            if seq <= 0 and self.tables[tbl.btree_idx].cell_count() == 0:
+                continue
+            var rec = List[Value]()
+            rec.append(Value.of_text(tbl.name))
+            rec.append(Value.of_int(seq))
+            new_bt.insert(rid, encode_record(rec))
+            rid += 1
+        self.tables[seq_bt_idx] = new_bt^
+
+    def _ensure_sqlite_sequence(mut self) raises:
+        if self.schema.find_table_index("sqlite_sequence") >= 0:
+            return
+        var ast = parse_sql(tokenize_sql("CREATE TABLE sqlite_sequence(name,seq)"))
+        var ct = ast.create_table_stmt[0].copy()
+        var btree_idx = len(self.tables)
+        self.tables.append(MemBTree())
+        self.schema.add_table(_table_def_from_ast(ct, btree_idx, "CREATE TABLE sqlite_sequence(name,seq)"))
+
+    # --- Writing the database file --------------------------------------------------------
+
+    def _write_index_tree(self, mut pages: List[List[UInt8]], page_size: Int, usable_size: Int, tbl: TableDef, idx: IndexDef) raises -> Int:
+        var entries = List[IndexEntry]()
+        var colls = List[String]()
+        var descs = List[Bool]()
+        self._index_entries(tbl, idx, entries, colls, descs)
+        var payloads = List[List[UInt8]](capacity=len(entries))
+        for e in range(len(entries)):
+            payloads.append(encode_index_payload(entries[e]))
+        return write_index_btree(pages, page_size, usable_size, payloads)
+
+    def _save_to_disk(mut self) raises:
+        """ Persists the whole database as a standard SQLite 3 file.
+
+        Every schema object is written: tables (original DDL), their implicit
+        sqlite_autoindex_* indexes, explicit indexes (rebuilt b-trees), views, triggers and
+        sqlite_master rows LeanSQL does not interpret. The file is replaced atomically
+        (temp file + fsync + rename) so a crash never leaves a half-written database."""
+        if not self._is_file_db():
+            self.dirty = False
+            return
+        self._check_writable()
+        self._update_sqlite_sequence()
 
         var page_size = 4096
         var usable_size = page_size
-        var n_tables = len(self.schema.tables)
-
         var pages = List[List[UInt8]]()
-        # Reserve Page 1 (index 0)
         var page1 = List[UInt8](capacity=page_size)
         for _ in range(page_size):
             page1.append(0)
         pages.append(page1^)
 
-        # --- Write User Tables (multi-page B-trees + overflow pages) ---
-        var root_pages = List[Int](capacity=n_tables)
-        for t in range(n_tables):
+        var m_type = List[String]()
+        var m_name = List[String]()
+        var m_tbl = List[String]()
+        var m_root = List[Int]()
+        var m_sql = List[String]()
+        var m_has_sql = List[Bool]()
+
+        for t in range(len(self.schema.tables)):
             var tbl = self.schema.tables[t]
-            var btree_idx = tbl.btree_idx
+            if tbl.is_virtual:
+                continue  # in-memory virtual table modules are not persisted
+            var alias = tbl.rowid_alias_index()
             var row_cells = List[TableLeafCell]()
-            if btree_idx >= 0 and btree_idx < len(self.tables):
-                var n_rows = self.tables[btree_idx].cell_count()
+            if tbl.btree_idx >= 0 and tbl.btree_idx < len(self.tables):
+                var n_rows = self.tables[tbl.btree_idx].cell_count()
                 for r in range(n_rows):
-                    var cell = self.tables[btree_idx].get_cell(r)
-                    row_cells.append(TableLeafCell(cell.rowid, cell.payload))
+                    var cell = self.tables[tbl.btree_idx].get_cell(r)
+                    if alias >= 0:
+                        # SQLite stores the INTEGER PRIMARY KEY as NULL in the record: it is the rowid.
+                        var vals = decode_record(cell.payload)
+                        if alias < len(vals):
+                            vals[alias] = Value.of_null()
+                        row_cells.append(TableLeafCell(cell.rowid, encode_record(vals)))
+                    else:
+                        row_cells.append(TableLeafCell(cell.rowid, cell.payload))
             var rp = self._write_table_btree(pages, page_size, usable_size, row_cells, 0)
-            root_pages.append(rp)
+            m_type.append("table")
+            m_name.append(tbl.name)
+            m_tbl.append(tbl.name)
+            m_root.append(rp)
+            m_sql.append(tbl.to_sql())
+            m_has_sql.append(True)
+            for a in range(len(tbl.auto_indexes)):
+                var aidx = tbl.auto_indexes[a]
+                var arp = self._write_index_tree(pages, page_size, usable_size, tbl, aidx)
+                m_type.append("index")
+                m_name.append(aidx.name)
+                m_tbl.append(tbl.name)
+                m_root.append(arp)
+                m_sql.append("")
+                m_has_sql.append(False)
 
-        # --- Build sqlite_master cells on Page 1 ---
+        for r in range(len(self.schema.extra_master_rows)):
+            var raw = self.schema.extra_master_rows[r]
+            m_type.append(raw.type_name)
+            m_name.append(raw.name)
+            m_tbl.append(raw.tbl_name)
+            m_root.append(0)
+            m_sql.append(raw.sql)
+            m_has_sql.append(True)
+
+        for i in range(len(self.schema.indices)):
+            var idx = self.schema.indices[i]
+            var tbl_opt = self.schema.find_table(idx.table_name)
+            if not tbl_opt:
+                continue
+            var irp = self._write_index_tree(pages, page_size, usable_size, tbl_opt.value(), idx)
+            m_type.append("index")
+            m_name.append(idx.name)
+            m_tbl.append(tbl_opt.value().name)
+            m_root.append(irp)
+            m_sql.append(idx.sql)
+            m_has_sql.append(True)
+
+        for v in range(len(self.schema.views)):
+            var view = self.schema.views[v]
+            m_type.append("view")
+            m_name.append(view.name)
+            m_tbl.append(view.name)
+            m_root.append(0)
+            m_sql.append(view.sql)
+            m_has_sql.append(True)
+
+        for tr in range(len(self.schema.triggers)):
+            var trg = self.schema.triggers[tr]
+            m_type.append("trigger")
+            m_name.append(trg.name)
+            m_tbl.append(trg.table_name)
+            m_root.append(0)
+            m_sql.append(trg.sql)
+            m_has_sql.append(True)
+
         var master_cells = List[TableLeafCell]()
-        for t in range(n_tables):
-            var tbl = self.schema.tables[t]
+        for m in range(len(m_type)):
             var vals = List[Value]()
-            vals.append(Value.of_text("table"))
-            vals.append(Value.of_text(tbl.name))
-            vals.append(Value.of_text(tbl.name))
-            vals.append(Value.of_int(Int64(root_pages[t])))
-            vals.append(Value.of_text(tbl.to_sql()))
-            var rec = encode_record(vals)
-            master_cells.append(TableLeafCell(Int64(t + 1), rec))
-
+            vals.append(Value.of_text(m_type[m]))
+            vals.append(Value.of_text(m_name[m]))
+            vals.append(Value.of_text(m_tbl[m]))
+            vals.append(Value.of_int(Int64(m_root[m])))
+            if m_has_sql[m]:
+                vals.append(Value.of_text(m_sql[m]))
+            else:
+                vals.append(Value.of_null())
+            master_cells.append(TableLeafCell(Int64(m + 1), encode_record(vals)))
         _ = self._write_table_btree(pages, page_size, usable_size, master_cells, 1)
 
-        # --- Write 100-byte Database Header into Page 1 ---
-        var disk_cc = self._read_disk_change_counter()
-        var next_cc = (self.file_change_counter if self.file_change_counter > disk_cc else disk_cc) + 1
-        self.file_change_counter = next_cc
+        # --- Write the file
+        var vfs = VFS()
+        var wal_path = self.database + "-wal"
+        var shm_path = self.database + "-shm"
+        var journal_path = self.database + "-journal"
+        var use_wal = self.journal_mode == JOURNAL_MODE_WAL
+        var next_cc: UInt32
+        if not vfs.file_exists(self.database):
+            # New file: no other connection can have it open, so write a temp file and rename it.
+            next_cc = self.file_change_counter + 1
+            self._write_header(pages, page_size, next_cc)
+            for stale in [journal_path, wal_path, shm_path]:
+                if vfs.file_exists(stale):
+                    vfs.delete_file(stale)
+            var tmp_path = self.database + "-leansql-tmp"
+            if vfs.file_exists(tmp_path):
+                vfs.delete_file(tmp_path)
+            var tf = vfs.open_disk(tmp_path, read_only=False, create=True)
+            for p_idx in range(len(pages)):
+                tf.write_all(Int64(p_idx) * Int64(page_size), page_size, pages[p_idx].unsafe_ptr())
+            tf.sync()
+            tf.close()
+            vfs.rename_file(tmp_path, self.database)
+            if use_wal:
+                self._write_wal_copy(pages, page_size, next_cc)
+        else:
+            # Existing file: update it in place under SQLite's locking protocol with a rollback
+            # journal, so SQLite processes holding the file open see the change (same inode) and a
+            # crash at any point is rolled back by SQLite or LeanSQL on the next open.
+            var f = vfs.open_disk(self.database, read_only=False, create=False)
+            if not f.os_lock_exclusive():
+                f.os_unlock()
+                f.close()
+                raise Error("database is locked")
+            try:
+                if journal_is_nonempty(self.database):
+                    playback_hot_journal(self.database, f)
+                var cur_size = Int(f.file_size())
+                var image = List[UInt8](capacity=cur_size)
+                for _ in range(cur_size):
+                    image.append(0)
+                if cur_size > 0:
+                    f.read_all(0, cur_size, image.unsafe_ptr())
+                var cur_cc: UInt32 = _u32_at(image, 24) if cur_size >= 28 else UInt32(0)
+                # Lost-update protection: refuse to overwrite a commit made by another connection
+                # after we last read the file.
+                if cur_size >= 28 and cur_cc != self.file_change_counter:
+                    raise Error("database is locked: the file was modified by another connection")
+                var old_ps = page_size
+                if cur_size >= 100:
+                    var ps_raw = (Int(image[16]) << 8) | Int(image[17])
+                    old_ps = 65536 if ps_raw == 1 else ps_raw
+                    if old_ps < 512 or old_ps > 65536:
+                        old_ps = page_size
+                    # Journal the *logical* old state: main file plus committed WAL frames, because
+                    # the WAL is removed below.
+                    var frames = read_wal_frames(self.database, old_ps)
+                    if len(frames) > 0:
+                        var want = Int(frames[len(frames) - 1].db_size_after_commit) * old_ps
+                        while len(image) < want:
+                            image.append(0)
+                        for fr in range(len(frames)):
+                            var p_off = (Int(frames[fr].pgno) - 1) * old_ps
+                            if p_off + old_ps <= len(image):
+                                for k in range(old_ps):
+                                    image[p_off + k] = frames[fr].data[k]
+                while len(image) % old_ps != 0:
+                    image.append(0)
+                next_cc = (self.file_change_counter if self.file_change_counter > cur_cc else cur_cc) + 1
+                self._write_header(pages, page_size, next_cc)
+                if len(image) > 0:
+                    write_rollback_journal(self.database, image, old_ps, next_cc * 2654435761 + 1)
+                if vfs.file_exists(shm_path):
+                    vfs.delete_file(shm_path)
+                if vfs.file_exists(wal_path):
+                    vfs.delete_file(wal_path)
+                for p_idx in range(len(pages)):
+                    f.write_all(Int64(p_idx) * Int64(page_size), page_size, pages[p_idx].unsafe_ptr())
+                f.truncate(Int64(len(pages)) * Int64(page_size))
+                f.sync()
+                if vfs.file_exists(journal_path):
+                    vfs.delete_file(journal_path)  # commit point
+                if use_wal:
+                    self._write_wal_copy(pages, page_size, next_cc)
+            except e:
+                f.os_unlock()
+                f.close()
+                raise e^
+            f.os_unlock()
+            f.close()
 
+        self.file_change_counter = next_cc
+        self.schema_cookie = self.schema_cookie + 1
+        self.dirty = False
+
+    def _write_header(self, mut pages: List[List[UInt8]], page_size: Int, cc: UInt32):
+        """ Fills the 100-byte database header on page 1."""
         var db_hdr = DbHeader()
         db_hdr.page_size = UInt32(page_size)
         db_hdr.db_size_pages = UInt32(len(pages))
-        db_hdr.schema_cookie = 1
+        db_hdr.file_change_counter = cc
+        db_hdr.version_valid_for = cc
+        # Root pages move on every rewrite, so the schema cookie must change too: SQLite
+        # connections re-read the schema only when the cookie differs from their cached copy.
+        db_hdr.schema_cookie = self.schema_cookie + 1
         db_hdr.schema_format = 4
-        db_hdr.file_change_counter = next_cc
-        db_hdr.version_valid_for = next_cc
+        db_hdr.text_encoding = 1
+        db_hdr.user_version = UInt32(Int(self.schema.user_version) & 0xFFFFFFFF)
+        db_hdr.app_id = self.app_id
         var hdr_bytes = db_hdr.encode()
         for i in range(100):
             pages[0][i] = hdr_bytes[i]
 
-        # --- Flush all pages to disk sequentially ---
+    def _write_wal_copy(self, pages: List[List[UInt8]], page_size: Int, cc: UInt32) raises:
+        """ journal_mode=WAL: also emit a valid single-commit WAL mirroring the new content."""
+        var wal_frames = List[WalFrame](capacity=len(pages))
+        var db_sz = UInt32(len(pages))
         for p_idx in range(len(pages)):
-            var page_file_offset = Int64(p_idx) * Int64(page_size)
-            _ = f.write(page_file_offset, page_size, pages[p_idx].unsafe_ptr())
+            wal_frames.append(WalFrame(UInt32(p_idx + 1), db_sz, pages[p_idx]))
+        write_wal_file(self.database, page_size, wal_frames, cc)
+        write_empty_shm(self.database)
 
-        f.close()
-
-        if self.journal_mode == JOURNAL_MODE_WAL:
-            var wal_frames = List[WalFrame](capacity=len(pages))
-            var db_sz = UInt32(len(pages))
-            for p_idx in range(len(pages)):
-                wal_frames.append(WalFrame(UInt32(p_idx + 1), db_sz, pages[p_idx]))
-            write_wal_file(self.database, page_size, wal_frames)
+    # --- Reading the database file --------------------------------------------------------
 
     def _load_from_disk(mut self) raises:
-        """ Reloads schema and tables from disk in standard SQLite 3 binary page format."""
+        """ Loads schema and tables from a standard SQLite 3 file (plus committed WAL frames).
+
+        Raises for files that are not SQLite databases. Schema objects LeanSQL cannot represent
+        faithfully make the connection read-only instead of being dropped on the next write."""
         if self.database == ":memory:" or self.database == "":
             return
         var vfs = VFS()
         if not vfs.file_exists(self.database):
             return
-        var f = vfs.open_disk(self.database, read_only=True, create=False)
-        var sz = f.file_size()
-        if sz < 100:
-            f.close()
-            return
-
+        var writable = True
+        var f: DiskFile
+        try:
+            f = vfs.open_disk(self.database, read_only=False, create=False)
+        except:
+            writable = False
+            f = vfs.open_disk(self.database, read_only=True, create=False)
         var buf = List[UInt8]()
-        for _ in range(Int(sz)):
-            buf.append(0)
-        _ = f.read(0, Int(sz), buf.unsafe_ptr())
+        var sz: Int
+        if not f.os_lock_shared():
+            f.os_unlock()
+            f.close()
+            raise Error("database is locked")
+        try:
+            # A journal left by a crashed writer (no live writer holds RESERVED) is hot: roll it back.
+            if writable and journal_is_nonempty(self.database) and not f.os_reserved_lock_held_elsewhere():
+                if not f.os_lock_exclusive():
+                    raise Error("database is locked")
+                playback_hot_journal(self.database, f)
+            sz = Int(f.file_size())
+            for _ in range(sz):
+                buf.append(0)
+            if sz > 0:
+                f.read_all(0, sz, buf.unsafe_ptr())
+        except e:
+            f.os_unlock()
+            f.close()
+            raise e^
+        f.os_unlock()
         f.close()
-
-        if len(buf) < 100:
+        if sz == 0:
             return
+        if sz < 100:
+            raise Error("file is not a database: " + self.database)
 
-        # 1. Check for standard SQLite 3 header ("SQLite format 3\000")
         var sqlite_magic = SQLITE_FILE_HEADER_MAGIC.as_bytes()
-        var is_sqlite3 = True
         for i in range(16):
             if buf[i] != sqlite_magic[i]:
-                is_sqlite3 = False
-                break
+                raise Error("file is not a database: " + self.database)
 
-        if is_sqlite3:
-            var page_size = 4096
-            if len(buf) >= 18:
-                var ps_raw = (Int(buf[16]) << 8) | Int(buf[17])
-                if ps_raw == 1:
-                    page_size = 65536
-                elif ps_raw > 0:
-                    page_size = ps_raw
+        var ps_raw = (Int(buf[16]) << 8) | Int(buf[17])
+        var page_size = 65536 if ps_raw == 1 else ps_raw
+        if page_size < 512 or page_size > 65536 or (page_size & (page_size - 1)) != 0:
+            raise Error("file is not a database (invalid page size): " + self.database)
+        var usable_size = page_size - Int(buf[20])
+        var disk_cc = _u32_at(buf, 24)
 
-            var reserved_space = Int(buf[20])
-            var usable_size = page_size - reserved_space
-            if len(buf) >= 28:
-                self.file_change_counter = (
-                    (UInt32(buf[24]) << 24)
-                    | (UInt32(buf[25]) << 16)
-                    | (UInt32(buf[26]) << 8)
-                    | UInt32(buf[27])
-                )
-
-            # Overlay committed WAL frames if <database>-wal exists
-            var wal_frames = read_wal_frames(self.database, page_size)
+        # Overlay committed WAL frames (validated salts + checksums) onto the page image.
+        var wal_frames = read_wal_frames(self.database, page_size)
+        if len(wal_frames) > 0:
+            var db_pages = Int(wal_frames[len(wal_frames) - 1].db_size_after_commit)
+            var want = db_pages * page_size
+            while len(buf) < want:
+                buf.append(0)
+            if len(buf) > want and want > 0:
+                buf.resize(want, 0)
             for wf_i in range(len(wal_frames)):
-                var wf = wal_frames[wf_i]
-                if wf.pgno >= 1:
-                    var p_off = (Int(wf.pgno) - 1) * page_size
-                    if p_off + page_size <= len(buf):
-                        for b in range(page_size):
-                            buf[p_off + b] = wf.data[b]
+                var p_off = (Int(wal_frames[wf_i].pgno) - 1) * page_size
+                if p_off + page_size <= len(buf):
+                    for b in range(page_size):
+                        buf[p_off + b] = wal_frames[wf_i].data[b]
 
-            self.schema = SchemaCatalog()
-            self.tables = List[MemBTree]()
+        var enc = _u32_at(buf, 56)
+        if enc != 0 and enc != 1:
+            raise Error("UTF-16 databases are not supported: " + self.database)
 
-            # Read Page 1 sqlite_master B-tree cells (supports interior + overflow)
-            var master_cells = List[TableLeafCell]()
-            self._read_table_btree_cells(buf, page_size, usable_size, 1, master_cells)
+        var new_schema = SchemaCatalog()
+        var new_tables = List[MemBTree]()
+        var read_only = String()
+        var uv = Int64(_u32_at(buf, 60))
+        if uv >= 2147483648:
+            uv -= 4294967296
+        new_schema.user_version = uv
 
-            for c_i in range(len(master_cells)):
-                var rec_vals = decode_record(master_cells[c_i].payload)
-                if len(rec_vals) >= 5:
-                    var tbl_type = rec_vals[0].to_string()
-                    var rootpage = Int(rec_vals[3].to_int())
-                    var sql_ddl = rec_vals[4].to_string()
+        var master_cells = List[TableLeafCell]()
+        self._read_table_btree_cells(buf, page_size, usable_size, 1, master_cells)
+        var rows = List[List[Value]]()
+        for c_i in range(len(master_cells)):
+            var rec = decode_record(master_cells[c_i].payload)
+            while len(rec) < 5:
+                rec.append(Value.of_null())
+            rows.append(rec^)
 
-                    if nocase_compare(tbl_type, "table") == 0 and sql_ddl.byte_length() > 0 and rootpage > 0:
-                        var ast = parse_sql(tokenize_sql(sql_ddl))
-                        if ast.stmt_type == STMT_CREATE_TABLE and len(ast.create_table_stmt) > 0:
-                            var ct = ast.create_table_stmt[0].copy()
-                            var btree_idx = len(self.tables)
-                            self.tables.append(MemBTree())
-                            var tbl_def = TableDef(ct.table_name, btree_idx)
-                            for col_i in range(len(ct.columns)):
-                                tbl_def.add_column(ct.columns[col_i])
+        # Pass 1: tables (indexes and triggers refer to them)
+        for r in range(len(rows)):
+            var obj_type = rows[r][0].to_string()
+            var name = rows[r][1].to_string()
+            var sql_ddl = rows[r][4].to_string() if not rows[r][4].is_null() else String()
+            var rootpage = Int(rows[r][3].to_int())
+            if nocase_compare(obj_type, "table") != 0:
+                continue
+            if rootpage <= 0:
+                # e.g. CREATE VIRTUAL TABLE: no b-tree of its own; keep the entry verbatim.
+                new_schema.extra_master_rows.append(RawMasterRow(obj_type, name, rows[r][2].to_string(), sql_ddl))
+                continue
+            var ct = CreateTableStmt(name)
+            var parse_err = String()
+            try:
+                var ast = parse_sql(tokenize_sql(sql_ddl))
+                if len(ast.create_table_stmt) == 0:
+                    parse_err = "not a CREATE TABLE statement"
+                else:
+                    ct = ast.create_table_stmt[0].copy()
+            except e:
+                parse_err = String(e)
+            if parse_err != "":
+                read_only = "cannot parse the schema of table " + name + " (" + parse_err + ")"
+                continue
+            if ct.without_rowid:
+                read_only = "WITHOUT ROWID table " + name + " is not supported"
+                continue
+            if ct.has_generated:
+                read_only = "table " + name + " has generated columns, which are not supported"
+                continue
+            var btree_idx = len(new_tables)
+            new_tables.append(MemBTree())
+            var tbl_def = _table_def_from_ast(ct, btree_idx, sql_ddl)
+            var table_cells = List[TableLeafCell]()
+            self._read_table_btree_cells(buf, page_size, usable_size, rootpage, table_cells)
+            var alias = tbl_def.rowid_alias_index()
+            var max_rid: Int64 = 0
+            for u_i in range(len(table_cells)):
+                var rid = table_cells[u_i].rowid
+                if rid > max_rid:
+                    max_rid = rid
+                var vals = decode_record(table_cells[u_i].payload)
+                if alias >= 0 or len(vals) < len(tbl_def.columns):
+                    var full = self._full_row_values(tbl_def, rid, table_cells[u_i].payload)
+                    new_tables[btree_idx].insert(rid, encode_record(full))
+                else:
+                    new_tables[btree_idx].insert(rid, table_cells[u_i].payload)
+            tbl_def.auto_rowid = max_rid + 1
+            new_schema.add_table(tbl_def)
 
-                            var table_cells = List[TableLeafCell]()
-                            self._read_table_btree_cells(
-                                buf, page_size, usable_size, rootpage, table_cells
-                            )
-                            var max_rid: Int64 = 0
-                            for u_i in range(len(table_cells)):
-                                var u_cell = table_cells[u_i].copy()
-                                if u_cell.rowid > max_rid:
-                                    max_rid = u_cell.rowid
-                                self.tables[btree_idx].insert(u_cell.rowid, u_cell.payload)
-                            tbl_def.auto_rowid = max_rid + 1
-                            self.schema.add_table(tbl_def)
-            return
+        # Pass 2: indexes, views, triggers and anything else
+        for r in range(len(rows)):
+            var obj_type = rows[r][0].to_string()
+            var name = rows[r][1].to_string()
+            var tbl_name = rows[r][2].to_string()
+            var has_sql = not rows[r][4].is_null()
+            var sql_ddl = rows[r][4].to_string() if has_sql else String()
+            if nocase_compare(obj_type, "table") == 0:
+                continue
+            if nocase_compare(obj_type, "index") == 0:
+                if not has_sql:
+                    continue  # sqlite_autoindex_*: re-derived from the table definition
+                try:
+                    var ast = parse_sql(tokenize_sql(sql_ddl))
+                    if len(ast.create_index_stmt) == 0:
+                        raise Error("not a CREATE INDEX statement")
+                    var ci = ast.create_index_stmt[0].copy()
+                    var idx_def = IndexDef(name, tbl_name, ci.is_unique, -1)
+                    idx_def.columns = ci.columns.copy()
+                    idx_def.collations = ci.collations.copy()
+                    idx_def.sql = sql_ddl
+                    new_schema.add_index(idx_def)
+                except e:
+                    read_only = "cannot parse index " + name + " (" + String(e) + ")"
+            elif nocase_compare(obj_type, "view") == 0:
+                new_schema.add_view(ViewDef(name, sql_ddl))
+            elif nocase_compare(obj_type, "trigger") == 0:
+                try:
+                    var ast = parse_sql(tokenize_sql(sql_ddl))
+                    if len(ast.create_trigger_stmt) == 0:
+                        raise Error("not a CREATE TRIGGER statement")
+                    var ctr = ast.create_trigger_stmt[0].copy()
+                    new_schema.add_trigger(TriggerDef(ctr.name, ctr.timing, ctr.event_type, ctr.table_name, ctr.action_sql, sql_ddl))
+                except:
+                    new_schema.extra_master_rows.append(RawMasterRow(obj_type, name, tbl_name, sql_ddl))
+            else:
+                new_schema.extra_master_rows.append(RawMasterRow(obj_type, name, tbl_name, sql_ddl))
+
+        # AUTOINCREMENT: never reuse a rowid recorded in sqlite_sequence
+        var seq_idx = new_schema.find_table_index("sqlite_sequence")
+        if seq_idx >= 0:
+            var seq_bt = new_tables[new_schema.tables[seq_idx].btree_idx].copy()
+            for r in range(seq_bt.cell_count()):
+                var vals = decode_record(seq_bt.get_cell(r).payload)
+                if len(vals) >= 2:
+                    var t_i = new_schema.find_table_index(vals[0].to_string())
+                    if t_i >= 0 and new_schema.tables[t_i].autoincrement and vals[1].to_int() + 1 > new_schema.tables[t_i].auto_rowid:
+                        new_schema.tables[t_i].auto_rowid = vals[1].to_int() + 1
+
+        # Keep this connection's in-memory virtual tables across reloads
+        var carried = self._virtual_table_defs()
+        for c in range(len(carried)):
+            if new_schema.find_table_index(carried[c].name) < 0:
+                new_schema.add_table(carried[c])
+
+        self.schema = new_schema^
+        self.tables = new_tables^
+        self.file_change_counter = disk_cc
+        self.schema_cookie = _u32_at(buf, 40)
+        self.app_id = _u32_at(buf, 68)
+        self.read_only_reason = read_only
+
+    def _virtual_table_defs(self) -> List[TableDef]:
+        var res = List[TableDef]()
+        for t in range(len(self.schema.tables)):
+            var tbl = self.schema.tables[t].copy()
+            if tbl.is_virtual:
+                res.append(tbl^)
+        return res^
 
     def _substitute_params(self, sql: String, params: List[Value]) -> String:
-        var bytes = sql.as_bytes()
-        var n = len(bytes)
+        """ Replaces `?` placeholders with SQL literals, skipping `?` inside string literals,
+        quoted identifiers and comments. Text is copied as UTF-8 byte ranges."""
+        var b = sql.as_bytes()
+        var n = len(b)
         var res = String()
+        var seg = 0
         var p_idx = 0
-        for i in range(n):
-            if bytes[i] == 63: # '?'
-                if p_idx < len(params):
-                    var p = params[p_idx]
-                    p_idx += 1
-                    if p.type_tag == SQLITE_TEXT:
-                        var escaped = String()
-                        var tb = p.text_val.as_bytes()
-                        for ti in range(len(tb)):
-                            if tb[ti] == 39:  # '\''
-                                escaped += "''"
-                            else:
-                                escaped += chr(Int(tb[ti]))
-                        res += "'" + escaped + "'"
-                    elif p.type_tag == SQLITE_BLOB:
-                        res += p.repr_string()
-                    elif p.type_tag == SQLITE_INTEGER:
-                        res += String(p.int_val)
-                    elif p.type_tag == SQLITE_FLOAT:
-                        res += String(p.float_val)
-                    else:
-                        res += "NULL"
-                else:
-                    res += "?"
-            else:
-                res += chr(Int(bytes[i]))
+        var i = 0
+        while i < n:
+            var c = b[i]
+            if c == 39 or c == 34 or c == 96:  # '...' "..." `...`
+                i += 1
+                while i < n:
+                    if b[i] == c:
+                        if i + 1 < n and b[i + 1] == c:
+                            i += 2
+                            continue
+                        break
+                    i += 1
+                i += 1
+                continue
+            if c == 91:  # [...]
+                while i < n and b[i] != 93:
+                    i += 1
+                i += 1
+                continue
+            if c == 45 and i + 1 < n and b[i + 1] == 45:
+                while i < n and b[i] != 10:
+                    i += 1
+                continue
+            if c == 47 and i + 1 < n and b[i + 1] == 42:
+                i += 2
+                while i + 1 < n and not (b[i] == 42 and b[i + 1] == 47):
+                    i += 1
+                i += 2
+                continue
+            if c == 63 and p_idx < len(params):  # '?'
+                res += String(StringSlice(unsafe_from_utf8=b[seg:i]))
+                res += _sql_literal(params[p_idx])
+                p_idx += 1
+                seg = i + 1
+            i += 1
+        if seg < n:
+            res += String(StringSlice(unsafe_from_utf8=b[seg:n]))
         return res^
 
     def execute_params(mut self, sql: String, params: List[Value]) raises -> Cursor:
@@ -819,71 +1441,81 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         return cur^
 
     def _execute_insert_internal(mut self, ins: InsertStmt) raises:
-        """ Executes an INSERT statement, including INSERT...SELECT, virtual tables, and AFTER INSERT triggers."""
-        self._sync_if_stale()
-        var tbl_opt = self.schema.find_table(ins.table_name)
-        if not tbl_opt:
+        """ Executes an INSERT statement, including INSERT...SELECT, virtual tables, and AFTER INSERT triggers.
+
+        The statement is atomic: if any row violates a constraint, no row is inserted."""
+        var t_idx = self.schema.find_table_index(ins.table_name)
+        if t_idx < 0:
             raise Error("no such table: " + ins.table_name)
-        var tbl_def = tbl_opt.value()
+        var tbl_def = self.schema.tables[t_idx].copy()
         var btree_idx = tbl_def.btree_idx
         var empty_row = Row(List[Value](), List[String]())
-        var pk_idx = tbl_def.primary_key_col_index()
+        var fn_reg = Optional(self.fn_registry.copy())
 
-        # Check if INSERT INTO ... SELECT
+        # Build the rows to insert
+        var new_rows = List[List[Value]]()
         if len(ins.select_stmt) > 0:
             var sel_rows = List[Row]()
             var sel_cols = List[String]()
             self._execute_select_internal(ins.select_stmt[0].copy(), sel_rows, sel_cols)
-            var rows_inserted = 0
             for r_idx in range(len(sel_rows)):
                 var s_row = sel_rows[r_idx]
                 var row_vals = List[Value]()
-                for c in range(len(tbl_def.columns)):
-                    if c < len(s_row):
-                        row_vals.append(s_row[c].copy())
-                    else:
-                        row_vals.append(Value.of_null())
-                var rowid = tbl_def.auto_rowid
-                tbl_def.auto_rowid += 1
-                if pk_idx >= 0 and pk_idx < len(row_vals):
-                    if row_vals[pk_idx].is_null():
-                        row_vals[pk_idx] = Value.of_int(rowid)
-                var payload = encode_record(row_vals)
-                self.tables[btree_idx].insert(rowid, payload)
-                rows_inserted += 1
-                self.last_rowid = rowid
-            self.change_count = rows_inserted
-            self.total_change_count += rows_inserted
-            self._save_to_disk()
-            return
-
-        var row_vals = List[Value]()
-        var explicit_rowid: Optional[Int64] = None
-
-        var fn_reg = Optional(self.fn_registry.copy())
-        if len(ins.columns) > 0:
-            for c in range(len(tbl_def.columns)):
-                var col_name = tbl_def.columns[c].name
-                var found_idx = -1
-                for k in range(len(ins.columns)):
-                    if nocase_compare(ins.columns[k], col_name) == 0:
-                        found_idx = k
-                        break
-                if found_idx >= 0 and found_idx < len(ins.values):
-                    var v = eval_expr_row(ins.values[found_idx], empty_row, List[String](), fn_registry=fn_reg)
-                    if c == pk_idx and not v.is_null():
-                        explicit_rowid = Optional(v.to_int())
-                    row_vals.append(v^)
-                elif tbl_def.columns[c].has_default:
-                    row_vals.append(tbl_def.columns[c].default_value.copy())
+                if len(ins.columns) > 0:
+                    for c in range(len(tbl_def.columns)):
+                        var found_idx = -1
+                        for k in range(len(ins.columns)):
+                            if nocase_compare(ins.columns[k], tbl_def.columns[c].name) == 0:
+                                found_idx = k
+                                break
+                        if found_idx >= 0 and found_idx < len(s_row):
+                            row_vals.append(s_row[found_idx].copy())
+                        elif tbl_def.columns[c].has_default:
+                            row_vals.append(self._column_default(tbl_def.columns[c]))
+                        else:
+                            row_vals.append(Value.of_null())
                 else:
-                    row_vals.append(Value.of_null())
+                    for c in range(len(tbl_def.columns)):
+                        if c < len(s_row):
+                            row_vals.append(s_row[c].copy())
+                        else:
+                            row_vals.append(Value.of_null())
+                new_rows.append(row_vals^)
         else:
-            for v_idx in range(len(ins.values)):
-                var v = eval_expr_row(ins.values[v_idx], empty_row, List[String](), fn_registry=fn_reg)
-                if v_idx == pk_idx and not v.is_null():
-                    explicit_rowid = Optional(v.to_int())
-                row_vals.append(v^)
+            if len(ins.columns) > 0:
+                for k in range(len(ins.columns)):
+                    if tbl_def.find_column_index(ins.columns[k]) < 0 and not tbl_def.is_virtual:
+                        raise Error("table " + tbl_def.name + " has no column named " + ins.columns[k])
+            var tuples = List[List[Expr]]()
+            tuples.append(ins.values.copy())
+            for t in range(len(ins.extra_rows)):
+                tuples.append(ins.extra_rows[t].copy())
+            for t in range(len(tuples)):
+                var exprs = tuples[t].copy()
+                var row_vals = List[Value]()
+                if len(ins.columns) > 0:
+                    for c in range(len(tbl_def.columns)):
+                        var col_name = tbl_def.columns[c].name
+                        var found_idx = -1
+                        for k in range(len(ins.columns)):
+                            if nocase_compare(ins.columns[k], col_name) == 0:
+                                found_idx = k
+                                break
+                        if found_idx >= 0 and found_idx < len(exprs):
+                            row_vals.append(eval_expr_row(exprs[found_idx], empty_row, List[String](), fn_registry=fn_reg))
+                        elif tbl_def.columns[c].has_default:
+                            row_vals.append(self._column_default(tbl_def.columns[c]))
+                        else:
+                            row_vals.append(Value.of_null())
+                else:
+                    for v_idx in range(len(exprs)):
+                        row_vals.append(eval_expr_row(exprs[v_idx], empty_row, List[String](), fn_registry=fn_reg))
+                    for c in range(len(row_vals), len(tbl_def.columns)):
+                        if tbl_def.columns[c].has_default:
+                            row_vals.append(self._column_default(tbl_def.columns[c]))
+                        else:
+                            row_vals.append(Value.of_null())
+                new_rows.append(row_vals^)
 
         if tbl_def.is_virtual:
             var mod_idx = -1
@@ -891,140 +1523,215 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 if nocase_compare(self.vtab_modules[i].module_name, tbl_def.virtual_module) == 0:
                     mod_idx = i
                     break
-            if mod_idx >= 0:
-                var rowid = self.vtab_modules[mod_idx].update_insert(ins.table_name, row_vals)
-                self.last_rowid = rowid
-                self.change_count = 1
-                self.total_change_count += 1
-                return
-            else:
+            if mod_idx < 0:
                 raise Error("Virtual table module not found: " + tbl_def.virtual_module)
+            for r in range(len(new_rows)):
+                self.last_rowid = self.vtab_modules[mod_idx].update_insert(ins.table_name, new_rows[r])
+            self.change_count = len(new_rows)
+            self.total_change_count += len(new_rows)
+            return
 
-        var rowid = tbl_def.auto_rowid
-        if explicit_rowid:
-            rowid = explicit_rowid.value()
-            if rowid >= tbl_def.auto_rowid:
-                tbl_def.auto_rowid = rowid + 1
-        else:
-            tbl_def.auto_rowid += 1
+        # Insert atomically: restore the table and its rowid counter on any constraint failure
+        var bt_snapshot = self.tables[btree_idx].copy()
+        var auto_snapshot = self.schema.tables[t_idx].auto_rowid
+        var inserted = List[Int64]()
+        try:
+            for r in range(len(new_rows)):
+                var row_vals = new_rows[r].copy()
+                var rowid = self._assign_rowid(t_idx, row_vals)
+                self.tables[btree_idx].insert(rowid, encode_record(row_vals))
+                new_rows[r] = row_vals^
+                inserted.append(rowid)
+            self._validate_table(t_idx, inserted)
+        except e:
+            self.tables[btree_idx] = bt_snapshot^
+            self.schema.tables[t_idx].auto_rowid = auto_snapshot
+            raise e^
 
-        if pk_idx >= 0 and pk_idx < len(row_vals):
-            if row_vals[pk_idx].is_null():
-                row_vals[pk_idx] = Value.of_int(rowid)
-
-        var t_idx = self.schema.find_table_index(tbl_def.name)
-        if t_idx >= 0:
-            self.schema.tables[t_idx].auto_rowid = tbl_def.auto_rowid
-
-        var payload = encode_record(row_vals)
-        self.tables[btree_idx].insert(rowid, payload)
-        self.last_rowid = rowid
-        self.change_count = 1
-        self.total_change_count += 1
-        self._save_to_disk()
+        if len(inserted) > 0:
+            self.last_rowid = inserted[len(inserted) - 1]
+        self.change_count = len(inserted)
+        self.total_change_count += len(inserted)
+        self._persist()
 
         # Fire AFTER INSERT triggers
         var trgs = self.schema.find_triggers_for_table(tbl_def.name, TRIGGER_AFTER, TRIGGER_EVENT_INSERT)
-        for t_i in range(len(trgs)):
-            var trg_sql = trgs[t_i].action_sql
-            if trg_sql != "":
-                # Substitute NEW.column references
+        for r in range(len(new_rows)):
+            for t_i in range(len(trgs)):
+                var trg_sql = trgs[t_i].action_sql
+                if trg_sql == "":
+                    continue
                 for c in range(len(tbl_def.columns)):
-                    var col_name = tbl_def.columns[c].name
-                    var val_str = row_vals[c].to_string() if c < len(row_vals) else "NULL"
-                    if row_vals[c].type_tag == SQLITE_TEXT:
-                        val_str = "'" + row_vals[c].text_val + "'"
-                    # Replace NEW.col_name
-                    var target_tag = "NEW." + col_name
-                    # Simple replacement
-                    var new_sql = String()
-                    var sql_bytes = trg_sql.as_bytes()
-                    var tag_bytes = target_tag.as_bytes()
-                    var b_pos = 0
-                    while b_pos < len(sql_bytes):
-                        var matched = True
-                        if b_pos + len(tag_bytes) <= len(sql_bytes):
-                            for k in range(len(tag_bytes)):
-                                if sql_bytes[b_pos + k] != tag_bytes[k]:
-                                    matched = False
-                                    break
-                        else:
-                            matched = False
-                        if matched:
-                            new_sql += val_str
-                            b_pos += len(tag_bytes)
-                        else:
-                            new_sql += chr(Int(sql_bytes[b_pos]))
-                            b_pos += 1
-                    trg_sql = new_sql
+                    var lit = _sql_literal(new_rows[r][c]) if c < len(new_rows[r]) else String("NULL")
+                    trg_sql = _replace_qualified_ref(trg_sql, "NEW." + tbl_def.columns[c].name, lit)
                 var d_rows = List[Row]()
                 var d_cols = List[String]()
                 self._execute_internal(trg_sql, d_rows, d_cols)
 
     def _execute_internal(mut self, sql: String, mut out_rows: List[Row], mut out_cols: List[String]) raises:
+        self._check_open()
         var tokens = tokenize_sql(sql)
         var ast = parse_sql(tokens)
         var st = ast.stmt_type
 
+        var is_write = (
+            st == STMT_CREATE_TABLE or st == STMT_CREATE_INDEX or st == STMT_DROP_INDEX
+            or st == STMT_DROP_TABLE or st == STMT_INSERT or st == STMT_UPDATE or st == STMT_DELETE
+            or st == STMT_ALTER_TABLE or st == STMT_CREATE_VIEW or st == STMT_DROP_VIEW
+            or st == STMT_CREATE_TRIGGER or st == STMT_DROP_TRIGGER
+        )
+        if is_write:
+            self._check_writable()
+        # Pick up changes committed by other connections before reading or writing.
+        self._sync_if_stale()
+
         # 1. CREATE TABLE
         if st == STMT_CREATE_TABLE:
             var ct = ast.create_table_stmt[0].copy()
+            if ct.is_temp:
+                raise Error("TEMP tables are not supported")
+            if ct.without_rowid:
+                raise Error("WITHOUT ROWID tables are not supported")
+            if ct.has_generated:
+                raise Error("generated columns are not supported")
+            var in_use = self.schema.name_in_use(ct.table_name)
+            if in_use == "table" or in_use == "view":
+                if ct.if_not_exists:
+                    self.change_count = 0
+                    return
+                raise Error(in_use + " " + ct.table_name + " already exists")
+            if in_use != "":
+                raise Error("there is already an " + in_use + " named " + ct.table_name)
+            if ct.table_name.lower().startswith("sqlite_"):
+                raise Error("object name reserved for internal use: " + ct.table_name)
             var btree_idx = len(self.tables)
             self.tables.append(MemBTree())
-            var tbl_def = TableDef(ct.table_name, btree_idx)
-            for i in range(len(ct.columns)):
-                tbl_def.add_column(ct.columns[i])
-            self.schema.add_table(tbl_def)
+            self.schema.add_table(_table_def_from_ast(ct, btree_idx, canonical_create_sql(sql)))
+            if ct.autoincrement:
+                self._ensure_sqlite_sequence()
             self.change_count = 0
-            self._save_to_disk()
+            self._persist()
 
         # 2. CREATE INDEX
         elif st == STMT_CREATE_INDEX:
             var ci = ast.create_index_stmt[0].copy()
-            var idx_btree_idx = len(self.tables)
-            self.tables.append(MemBTree())
-            var idx_def = IndexDef(ci.index_name, ci.table_name, ci.is_unique, idx_btree_idx)
-            for i in range(len(ci.columns)):
-                idx_def.columns.append(ci.columns[i])
+            var in_use = self.schema.name_in_use(ci.index_name)
+            if in_use == "index" and ci.if_not_exists:
+                self.change_count = 0
+                return
+            if in_use != "":
+                raise Error(("index " if in_use == "index" else "there is already a " + in_use + " named ") + ci.index_name + (" already exists" if in_use == "index" else ""))
+            if ci.index_name.lower().startswith("sqlite_"):
+                raise Error("object name reserved for internal use: " + ci.index_name)
+            var t_idx = self.schema.find_table_index(ci.table_name)
+            if t_idx < 0:
+                raise Error("no such table: " + ci.table_name)
+            var tbl = self.schema.tables[t_idx].copy()
+            if tbl.is_virtual:
+                raise Error("virtual tables may not be indexed")
+            for k in range(len(ci.columns)):
+                if ci.columns[k] != "" and tbl.find_column_index(ci.columns[k]) < 0:
+                    raise Error("no such column: " + ci.columns[k])
+            var idx_def = IndexDef(ci.index_name, tbl.name, ci.is_unique, -1)
+            idx_def.columns = ci.columns.copy()
+            idx_def.collations = ci.collations.copy()
+            idx_def.sql = canonical_create_sql(sql)
+            # Build the entries now: validates expressions / partial WHERE and uniqueness.
+            var entries = List[IndexEntry]()
+            var colls = List[String]()
+            var descs = List[Bool]()
+            self._index_entries(tbl, idx_def, entries, colls, descs)
+            if ci.is_unique and find_duplicate_key(entries, colls, descs) >= 0:
+                raise self._unique_error(tbl, idx_def)
             self.schema.add_index(idx_def)
             self.change_count = 0
-            self._save_to_disk()
+            self._persist()
 
         # 3. DROP INDEX
         elif st == STMT_DROP_INDEX:
             var di = ast.drop_index_stmt[0].copy()
+            if not self.schema.find_index(di.index_name):
+                if self.schema.name_in_use(di.index_name) == "index":
+                    raise Error("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped")
+                if di.if_exists:
+                    self.change_count = 0
+                    return
+                raise Error("no such index: " + di.index_name)
             _ = self.schema.drop_index(di.index_name)
             self.change_count = 0
-            self._save_to_disk()
+            self._persist()
+
+        # 3b. DROP TABLE
+        elif st == STMT_DROP_TABLE:
+            var dt = ast.drop_index_stmt[0].copy()
+            var t_idx = self.schema.find_table_index(dt.index_name)
+            if t_idx < 0:
+                if dt.if_exists:
+                    self.change_count = 0
+                    return
+                raise Error("no such table: " + dt.index_name)
+            var tbl = self.schema.tables[t_idx].copy()
+            if tbl.name.lower().startswith("sqlite_"):
+                raise Error("table " + tbl.name + " may not be dropped")
+            if tbl.btree_idx >= 0 and tbl.btree_idx < len(self.tables):
+                self.tables[tbl.btree_idx] = MemBTree()
+            var keep_idx = List[IndexDef]()
+            for i in range(len(self.schema.indices)):
+                if nocase_compare(self.schema.indices[i].table_name, tbl.name) != 0:
+                    keep_idx.append(self.schema.indices[i].copy())
+            self.schema.indices = keep_idx^
+            var keep_trg = List[TriggerDef]()
+            for i in range(len(self.schema.triggers)):
+                if nocase_compare(self.schema.triggers[i].table_name, tbl.name) != 0:
+                    keep_trg.append(self.schema.triggers[i].copy())
+            self.schema.triggers = keep_trg^
+            _ = self.schema.drop_table(tbl.name)
+            self.change_count = 0
+            self._persist()
 
         # 4. TRANSACTIONS
         elif st == STMT_TRANS:
             var tr = ast.trans_stmt[0].copy()
             if tr.op_type == TK_BEGIN:
-                self.autocommit_mode = False
-                self.tx_snapshot = self.tables.copy()
+                if not self.autocommit_mode:
+                    raise Error("cannot start a transaction within a transaction")
+                self._begin_tx(False)
             elif tr.op_type == TK_COMMIT:
-                self.autocommit_mode = True
-                self.tx_snapshot = List[MemBTree]()
-                self._save_to_disk()
+                if not self.autocommit_mode:
+                    self._commit_tx()
             elif tr.op_type == TK_ROLLBACK:
                 if tr.name != "":
+                    var found = -1
                     for i in range(len(self.savepoints)):
                         if nocase_compare(self.savepoints[i].name, tr.name) == 0:
-                            self.tables = self.savepoints[i].tables.copy()
-                            break
+                            found = i
+                    if found < 0:
+                        raise Error("no such savepoint: " + tr.name)
+                    self.tables = self.savepoints[found].tables.copy()
+                    self.schema = self.savepoints[found].schema.copy()
+                    var kept = List[SavepointSnapshot]()
+                    for i in range(found + 1):
+                        kept.append(self.savepoints[i].copy())
+                    self.savepoints = kept^
                 else:
-                    if len(self.tx_snapshot) > 0:
-                        self.tables = self.tx_snapshot.copy()
-                    self.autocommit_mode = True
+                    self._rollback_tx()
             elif tr.op_type == TK_SAVEPOINT:
-                self.savepoints.append(SavepointSnapshot(tr.name, self.tables))
+                if self.autocommit_mode:
+                    self._begin_tx(True)
+                self.savepoints.append(SavepointSnapshot(tr.name, self.tables, self.schema))
             elif tr.op_type == TK_RELEASE:
-                var new_sp = List[SavepointSnapshot]()
+                var found = -1
                 for i in range(len(self.savepoints)):
-                    if nocase_compare(self.savepoints[i].name, tr.name) != 0:
-                        new_sp.append(self.savepoints[i].copy())
-                self.savepoints = new_sp^
+                    if nocase_compare(self.savepoints[i].name, tr.name) == 0:
+                        found = i
+                if found < 0:
+                    raise Error("no such savepoint: " + tr.name)
+                var kept = List[SavepointSnapshot]()
+                for i in range(found):
+                    kept.append(self.savepoints[i].copy())
+                self.savepoints = kept^
+                if len(self.savepoints) == 0 and self.tx_from_savepoint:
+                    self._commit_tx()
             self.change_count = 0
 
         # 5. INSERT
@@ -1033,54 +1740,65 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
 
         # 6. UPDATE
         elif st == STMT_UPDATE:
-            self._sync_if_stale()
             var fn_reg = Optional(self.fn_registry.copy())
             var upd = ast.update_stmt[0].copy()
-            var tbl_opt = self.schema.find_table(upd.table_name)
-            if not tbl_opt:
+            var t_idx = self.schema.find_table_index(upd.table_name)
+            if t_idx < 0:
                 raise Error("no such table: " + upd.table_name)
-            var tbl_def = tbl_opt.value()
+            var tbl_def = self.schema.tables[t_idx].copy()
             var btree_idx = tbl_def.btree_idx
+            var col_names = self._col_names(tbl_def)
+            var alias = tbl_def.rowid_alias_index()
+            for s in range(len(upd.assignments)):
+                if tbl_def.find_column_index(upd.assignments[s].col_name) < 0:
+                    raise Error("no such column: " + upd.assignments[s].col_name)
+
+            # Compute every new row first, then apply them atomically.
+            var old_rowids = List[Int64]()
+            var new_values = List[List[Value]]()
             var n_cells = self.tables[btree_idx].cell_count()
-
-            var col_names = List[String]()
-            for c in range(len(tbl_def.columns)):
-                col_names.append(tbl_def.columns[c].name)
-
-            var rows_updated = 0
             for i in range(n_cells):
                 var cell = self.tables[btree_idx].get_cell(i)
-                var row_vals = decode_record(cell.payload)
+                var row_vals = self._full_row_values(tbl_def, cell.rowid, cell.payload)
                 var row = Row(row_vals, col_names)
-
-                var matches = True
                 if len(upd.where_expr) > 0:
-                    var w_res = eval_expr_row(upd.where_expr[0], row, col_names, fn_registry=fn_reg)
-                    if w_res.is_null() or w_res.to_int() == 0:
-                        matches = False
+                    if not _is_true(eval_expr_row(upd.where_expr[0], row, col_names, fn_registry=fn_reg)):
+                        continue
+                var new_vals = row_vals.copy()
+                for s in range(len(upd.assignments)):
+                    var c = tbl_def.find_column_index(upd.assignments[s].col_name)
+                    new_vals[c] = eval_expr_row(upd.assignments[s].expr, row, col_names, fn_registry=fn_reg)
+                old_rowids.append(cell.rowid)
+                new_values.append(new_vals^)
 
-                if matches:
-                    var new_vals = List[Value]()
-                    for c in range(len(row_vals)):
-                        new_vals.append(row_vals[c].copy())
+            var bt_snapshot = self.tables[btree_idx].copy()
+            var changed = List[Int64]()
+            try:
+                for i in range(len(old_rowids)):
+                    _ = self.tables[btree_idx].delete(old_rowids[i])
+                for i in range(len(old_rowids)):
+                    var new_rowid = old_rowids[i]
+                    if alias >= 0:
+                        if new_values[i][alias].is_null():
+                            raise Error("datatype mismatch: " + tbl_def.name + "." + tbl_def.columns[alias].name + " must be an integer")
+                        new_rowid = self._coerce_rowid(new_values[i][alias], tbl_def, alias)
+                        new_values[i][alias] = Value.of_int(new_rowid)
+                        if self.tables[btree_idx].contains(new_rowid):
+                            raise Error("UNIQUE constraint failed: " + tbl_def.name + "." + tbl_def.columns[alias].name)
+                    self.tables[btree_idx].insert(new_rowid, encode_record(new_values[i]))
+                    changed.append(new_rowid)
+                self._validate_table(t_idx, changed)
+            except e:
+                self.tables[btree_idx] = bt_snapshot^
+                raise e^
+            for i in range(len(changed)):
+                if changed[i] >= self.schema.tables[t_idx].auto_rowid:
+                    self.schema.tables[t_idx].auto_rowid = changed[i] + 1
 
-                    for s in range(len(upd.assignments)):
-                        var col_name = upd.assignments[s].col_name
-                        var expr = upd.assignments[s].expr
-                        var val = eval_expr_row(expr, row, col_names, fn_registry=fn_reg)
-                        for c in range(len(col_names)):
-                            if nocase_compare(col_names[c], col_name) == 0:
-                                new_vals[c] = val^
-                                break
-
-                    var new_payload = encode_record(new_vals)
-                    _ = self.tables[btree_idx].delete(cell.rowid)
-                    self.tables[btree_idx].insert(cell.rowid, new_payload)
-                    rows_updated += 1
-
+            var rows_updated = len(changed)
             self.change_count = rows_updated
             self.total_change_count += rows_updated
-            self._save_to_disk()
+            self._persist()
 
             # Fire AFTER UPDATE triggers
             if rows_updated > 0:
@@ -1139,13 +1857,13 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
 
             for i in range(n_cells):
                 var cell = self.tables[btree_idx].get_cell(i)
-                var row_vals = decode_record(cell.payload)
+                var row_vals = self._full_row_values(tbl_def, cell.rowid, cell.payload)
                 var row = Row(row_vals, col_names)
 
                 var matches = True
                 if len(del_stmt.where_expr) > 0:
                     var w_res = eval_expr_row(del_stmt.where_expr[0], row, col_names, fn_registry=fn_reg)
-                    if w_res.is_null() or w_res.to_int() == 0:
+                    if not _is_true(w_res):
                         matches = False
 
                 if matches:
@@ -1157,7 +1875,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
             var rows_deleted = len(to_delete)
             self.change_count = rows_deleted
             self.total_change_count += rows_deleted
-            self._save_to_disk()
+            self._persist()
 
             # Fire AFTER DELETE triggers
             if rows_deleted > 0:
@@ -1227,8 +1945,9 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
             elif nocase_compare(prg.pragma_name, "user_version") == 0:
                 out_cols.append("user_version")
                 if prg.has_val:
+                    self._check_writable()
                     self.schema.user_version = Int64(atol(prg.pragma_val))
-                    self._save_to_disk()
+                    self._persist()
                 else:
                     var vals = List[Value]()
                     vals.append(Value.of_int(self.schema.user_version))
@@ -1267,7 +1986,8 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 out_cols.append("busy")
                 out_cols.append("log")
                 out_cols.append("checkpointed")
-                self._save_to_disk()
+                if self.autocommit_mode and self.read_only_reason == "":
+                    self._save_to_disk()
                 var vals = List[Value]()
                 vals.append(Value.of_int(0))
                 vals.append(Value.of_int(0))
@@ -1277,56 +1997,144 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         # 10. ALTER TABLE
         elif st == STMT_ALTER_TABLE:
             var alt = ast.alter_table_stmt[0].copy()
+            var t_idx = self.schema.find_table_index(alt.table_name)
+            if t_idx < 0:
+                raise Error("no such table: " + alt.table_name)
+            var tbl = self.schema.tables[t_idx].copy()
+            if tbl.is_virtual:
+                raise Error("virtual tables may not be altered")
+            if tbl.name.lower().startswith("sqlite_"):
+                raise Error("table " + tbl.name + " may not be altered")
             if alt.op_type == ALTER_RENAME_TABLE:
-                _ = self.schema.rename_table(alt.table_name, alt.new_name)
+                var new_name = alt.new_name
+                var in_use = self.schema.name_in_use(new_name)
+                if in_use != "" and nocase_compare(new_name, tbl.name) != 0:
+                    raise Error("there is already another table or index with this name: " + new_name)
+                if new_name.lower().startswith("sqlite_"):
+                    raise Error("object name reserved for internal use: " + new_name)
+                var old_name = tbl.name
+                self.schema.tables[t_idx].name = new_name
+                self.schema.tables[t_idx].sql = replace_create_name(tbl.to_sql(), new_name)
+                for a in range(len(self.schema.tables[t_idx].auto_indexes)):
+                    var a_name = self.schema.tables[t_idx].auto_indexes[a].name
+                    var suffix = a_name.split("_")[len(a_name.split("_")) - 1]
+                    self.schema.tables[t_idx].auto_indexes[a].name = "sqlite_autoindex_" + new_name + "_" + String(suffix)
+                    self.schema.tables[t_idx].auto_indexes[a].table_name = new_name
+                for i in range(len(self.schema.indices)):
+                    if nocase_compare(self.schema.indices[i].table_name, old_name) == 0:
+                        self.schema.indices[i].table_name = new_name
+                        self.schema.indices[i].sql = rename_identifier_in_sql(self.schema.indices[i].sql, old_name, new_name, False)
+                for i in range(len(self.schema.triggers)):
+                    if nocase_compare(self.schema.triggers[i].table_name, old_name) == 0:
+                        self.schema.triggers[i].table_name = new_name
+                    self.schema.triggers[i].sql = rename_identifier_in_sql(self.schema.triggers[i].sql, old_name, new_name, False)
+                    self.schema.triggers[i].action_sql = rename_identifier_in_sql(self.schema.triggers[i].action_sql, old_name, new_name, False)
+                for v in range(len(self.schema.views)):
+                    self.schema.views[v].sql = rename_identifier_in_sql(self.schema.views[v].sql, old_name, new_name, True)
             elif alt.op_type == ALTER_ADD_COLUMN:
-                if len(alt.column_def) > 0:
-                    _ = self.schema.add_column_to_table(alt.table_name, alt.column_def[0])
+                var col = alt.column_def[0].copy()
+                if tbl.find_column_index(col.name) >= 0:
+                    raise Error("duplicate column name: " + col.name)
+                var up = col.default_expr_sql.upper()
+                if up == "CURRENT_TIMESTAMP" or up == "CURRENT_DATE" or up == "CURRENT_TIME":
+                    raise Error("Cannot add a column with non-constant default")
+                var def_val = self._column_default(col)
+                # Existing rows get the default (SQLite reads short records the same way).
+                var bt = self.tables[tbl.btree_idx].copy()
+                var new_bt = MemBTree()
+                for r in range(bt.cell_count()):
+                    var cell = bt.get_cell(r)
+                    var vals = self._full_row_values(tbl, cell.rowid, cell.payload)
+                    vals.append(def_val.copy())
+                    new_bt.insert(cell.rowid, encode_record(vals))
+                self.tables[tbl.btree_idx] = new_bt^
+                self.schema.tables[t_idx].add_column(col)
+                self.schema.tables[t_idx].sql = add_column_to_create_sql(tbl.to_sql(), alter_add_column_text(sql))
             elif alt.op_type == ALTER_RENAME_COLUMN:
+                var nb = alt.new_name.as_bytes()
                 var colon_pos = -1
-                var n_bytes = alt.new_name.as_bytes()
-                for b in range(len(n_bytes)):
-                    if n_bytes[b] == 58: # ':'
+                for b in range(len(nb)):
+                    if nb[b] == 58:  # ':'
                         colon_pos = b
                         break
-                if colon_pos >= 0:
-                    var old_c = String()
-                    for b in range(colon_pos):
-                        old_c += chr(Int(n_bytes[b]))
-                    var new_c = String()
-                    for b in range(colon_pos + 1, len(n_bytes)):
-                        new_c += chr(Int(n_bytes[b]))
-                    _ = self.schema.rename_column(alt.table_name, old_c, new_c)
+                if colon_pos < 0:
+                    raise Error("malformed RENAME COLUMN")
+                var old_c = String(StringSlice(unsafe_from_utf8=nb[0:colon_pos]))
+                var new_c = String(StringSlice(unsafe_from_utf8=nb[colon_pos + 1:len(nb)]))
+                var c_idx = tbl.find_column_index(old_c)
+                if c_idx < 0:
+                    raise Error("no such column: \"" + old_c + "\"")
+                if tbl.find_column_index(new_c) >= 0 and nocase_compare(old_c, new_c) != 0:
+                    raise Error("duplicate column name: " + new_c)
+                self.schema.tables[t_idx].columns[c_idx].name = new_c
+                self.schema.tables[t_idx].sql = rename_identifier_in_sql(tbl.to_sql(), old_c, new_c, True)
+                for a in range(len(self.schema.tables[t_idx].auto_indexes)):
+                    for k in range(len(self.schema.tables[t_idx].auto_indexes[a].columns)):
+                        if nocase_compare(self.schema.tables[t_idx].auto_indexes[a].columns[k], old_c) == 0:
+                            self.schema.tables[t_idx].auto_indexes[a].columns[k] = new_c
+                for i in range(len(self.schema.indices)):
+                    if nocase_compare(self.schema.indices[i].table_name, tbl.name) == 0:
+                        self.schema.indices[i].sql = rename_identifier_in_sql(self.schema.indices[i].sql, old_c, new_c, True)
+                        for k in range(len(self.schema.indices[i].columns)):
+                            if nocase_compare(self.schema.indices[i].columns[k], old_c) == 0:
+                                self.schema.indices[i].columns[k] = new_c
             self.change_count = 0
-            self._save_to_disk()
+            self._persist()
 
         # 11. CREATE VIEW
         elif st == STMT_CREATE_VIEW:
             var cv = ast.create_view_stmt[0].copy()
-            self.schema.add_view(ViewDef(cv.view_name, ""))
+            var in_use = self.schema.name_in_use(cv.view_name)
+            if in_use != "":
+                if cv.if_not_exists and (in_use == "view" or in_use == "table"):
+                    self.change_count = 0
+                    return
+                raise Error(in_use + " " + cv.view_name + " already exists")
+            self.schema.add_view(ViewDef(cv.view_name, canonical_create_sql(sql)))
             self.change_count = 0
+            self._persist()
 
         # 12. DROP VIEW
         elif st == STMT_DROP_VIEW:
             var dv = ast.drop_view_stmt[0].copy()
-            _ = self.schema.drop_view(dv.view_name)
+            if not self.schema.drop_view(dv.view_name):
+                if not dv.if_exists:
+                    raise Error("no such view: " + dv.view_name)
+                self.change_count = 0
+                return
             self.change_count = 0
+            self._persist()
 
         # 13. CREATE TRIGGER
         elif st == STMT_CREATE_TRIGGER:
             var ct = ast.create_trigger_stmt[0].copy()
-            self.schema.add_trigger(TriggerDef(ct.name, ct.timing, ct.event_type, ct.table_name, ct.action_sql))
+            if self.schema.find_trigger(ct.name):
+                if ct.if_not_exists:
+                    self.change_count = 0
+                    return
+                raise Error("trigger " + ct.name + " already exists")
+            if self.schema.find_table_index(ct.table_name) < 0:
+                raise Error("no such table: main." + ct.table_name)
+            self.schema.add_trigger(TriggerDef(ct.name, ct.timing, ct.event_type, ct.table_name, ct.action_sql, canonical_create_sql(sql)))
             self.change_count = 0
+            self._persist()
 
         # 14. DROP TRIGGER
         elif st == STMT_DROP_TRIGGER:
             var dt = ast.drop_trigger_stmt[0].copy()
-            _ = self.schema.drop_trigger(dt.name)
+            if not self.schema.drop_trigger(dt.name):
+                if not dt.if_exists:
+                    raise Error("no such trigger: " + dt.name)
+                self.change_count = 0
+                return
             self.change_count = 0
+            self._persist()
 
         # 15. CREATE VIRTUAL TABLE
         elif st == STMT_CREATE_VIRTUAL_TABLE:
             var cv = ast.create_virtual_table_stmt[0].copy()
+            if self.schema.name_in_use(cv.table_name) != "":
+                raise Error("table " + cv.table_name + " already exists")
             var mod_idx = -1
             for i in range(len(self.vtab_modules)):
                 if nocase_compare(self.vtab_modules[i].module_name, cv.module_name) == 0:
@@ -1500,7 +2308,27 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 vals.append(Value.of_text(tbl.name))
                 vals.append(Value.of_text(tbl.name))
                 vals.append(Value.of_int(Int64(tbl.btree_idx + 1)))
-                vals.append(Value.of_text("CREATE TABLE " + tbl.name))
+                if tbl.is_virtual:
+                    vals.append(Value.of_text("CREATE VIRTUAL TABLE " + tbl.name + " USING " + tbl.virtual_module + "(" + tbl.virtual_args + ")"))
+                else:
+                    vals.append(Value.of_text(tbl.to_sql()))
+                candidate_rows.append(Row(vals, table_col_names.copy()))
+                for a in range(len(tbl.auto_indexes)):
+                    var a_vals = List[Value]()
+                    a_vals.append(Value.of_text("index"))
+                    a_vals.append(Value.of_text(tbl.auto_indexes[a].name))
+                    a_vals.append(Value.of_text(tbl.name))
+                    a_vals.append(Value.of_int(0))
+                    a_vals.append(Value.of_null())
+                    candidate_rows.append(Row(a_vals, table_col_names.copy()))
+            for r in range(len(self.schema.extra_master_rows)):
+                var raw = self.schema.extra_master_rows[r]
+                var vals = List[Value]()
+                vals.append(Value.of_text(raw.type_name))
+                vals.append(Value.of_text(raw.name))
+                vals.append(Value.of_text(raw.tbl_name))
+                vals.append(Value.of_int(0))
+                vals.append(Value.of_text(raw.sql))
                 candidate_rows.append(Row(vals, table_col_names.copy()))
             for i in range(len(self.schema.indices)):
                 var idx = self.schema.indices[i]
@@ -1508,8 +2336,8 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 vals.append(Value.of_text("index"))
                 vals.append(Value.of_text(idx.name))
                 vals.append(Value.of_text(idx.table_name))
-                vals.append(Value.of_int(Int64(idx.btree_idx + 1)))
-                vals.append(Value.of_text("CREATE INDEX " + idx.name + " ON " + idx.table_name))
+                vals.append(Value.of_int(0))
+                vals.append(Value.of_text(idx.sql if idx.sql != "" else "CREATE INDEX " + idx.name + " ON " + idx.table_name))
                 candidate_rows.append(Row(vals, table_col_names.copy()))
             for v in range(len(self.schema.views)):
                 var view = self.schema.views[v]
@@ -1518,7 +2346,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 vals.append(Value.of_text(view.name))
                 vals.append(Value.of_text(view.name))
                 vals.append(Value.of_int(0))
-                vals.append(Value.of_text("CREATE VIEW " + view.name))
+                vals.append(Value.of_text(view.sql))
                 candidate_rows.append(Row(vals, table_col_names.copy()))
             for tr in range(len(self.schema.triggers)):
                 var trg = self.schema.triggers[tr]
@@ -1527,7 +2355,7 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                 vals.append(Value.of_text(trg.name))
                 vals.append(Value.of_text(trg.table_name))
                 vals.append(Value.of_int(0))
-                vals.append(Value.of_text("CREATE TRIGGER " + trg.name + " " + trg.action_sql))
+                vals.append(Value.of_text(trg.sql if trg.sql != "" else "CREATE TRIGGER " + trg.name + " " + trg.action_sql))
                 candidate_rows.append(Row(vals, table_col_names.copy()))
 
         elif len(sel.from_subquery) > 0:
@@ -2183,15 +3011,51 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                         except_rows.append(out_rows[i].copy())
                 out_rows = except_rows^
 
-    def commit(mut self) raises:
+    def _begin_tx(mut self, from_savepoint: Bool):
+        self.autocommit_mode = False
+        self.tx_from_savepoint = from_savepoint
+        self.tx_snapshot = self.tables.copy()
+        self.tx_schema = self.schema.copy()
+        self.savepoints = List[SavepointSnapshot]()
+        self.dirty = False
+
+    def _end_tx(mut self):
         self.autocommit_mode = True
+        self.tx_from_savepoint = False
         self.tx_snapshot = List[MemBTree]()
-        self._save_to_disk()
+        self.tx_schema = SchemaCatalog()
+        self.savepoints = List[SavepointSnapshot]()
+        self.dirty = False
+
+    def _commit_tx(mut self) raises:
+        """ Writes the transaction's changes. On failure the transaction is rolled back."""
+        if self.autocommit_mode:
+            return
+        if self.dirty:
+            self.autocommit_mode = True
+            try:
+                self._save_to_disk()
+            except e:
+                self.autocommit_mode = False
+                self._rollback_tx()
+                raise e^
+        self._end_tx()
+
+    def _rollback_tx(mut self):
+        if self.autocommit_mode:
+            return
+        self.tables = self.tx_snapshot.copy()
+        self.schema = self.tx_schema.copy()
+        self._end_tx()
+
+    def commit(mut self) raises:
+        """ Commits the open transaction, if any (autocommit statements are already on disk)."""
+        self._check_open()
+        self._commit_tx()
 
     def rollback(mut self) raises:
-        if len(self.tx_snapshot) > 0:
-            self.tables = self.tx_snapshot.copy()
-        self.autocommit_mode = True
+        """ Discards the open transaction, if any."""
+        self._rollback_tx()
 
     def changes(self) -> Int:
         return self.change_count
@@ -2206,10 +3070,9 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         return self.autocommit_mode
 
     def close(mut self):
-        try:
-            self._save_to_disk()
-        except:
-            pass
+        """ Closes the connection. Like SQLite, an uncommitted transaction is rolled back;
+        nothing is written (autocommit statements were persisted when they ran)."""
+        self._rollback_tx()
         self.tables = List[MemBTree]()
         self.savepoints = List[SavepointSnapshot]()
         self.tx_snapshot = List[MemBTree]()
@@ -2217,3 +3080,128 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
 
 def connect(database: String = ":memory:") raises -> Connection:
     return Connection(database)
+
+
+# === Module helpers ===
+
+
+def _u32_at(buf: List[UInt8], off: Int) -> UInt32:
+    return (UInt32(buf[off]) << 24) | (UInt32(buf[off + 1]) << 16) | (UInt32(buf[off + 2]) << 8) | UInt32(buf[off + 3])
+
+
+def _is_true(v: Value) -> Bool:
+    """ SQL truth value: NULL is not true; numbers are true when non-zero."""
+    if v.is_null():
+        return False
+    if v.type_tag == SQLITE_INTEGER:
+        return v.int_val != 0
+    if v.type_tag == SQLITE_FLOAT:
+        return v.float_val != 0.0
+    return v.to_float() != 0.0
+
+
+def _sql_literal(v: Value) -> String:
+    """ Renders a bound parameter as an SQL literal."""
+    if v.type_tag == SQLITE_TEXT:
+        return "'" + v.text_val.replace("'", "''") + "'"
+    if v.type_tag == SQLITE_BLOB:
+        return v.repr_string()
+    if v.type_tag == SQLITE_INTEGER:
+        return String(v.int_val)
+    if v.type_tag == SQLITE_FLOAT:
+        return String(v.float_val)
+    return "NULL"
+
+
+def _pad2(v: Int) -> String:
+    return ("0" if v < 10 else "") + String(v)
+
+
+def _utc_now_text(kind: String) -> String:
+    """ CURRENT_TIMESTAMP ('YYYY-MM-DD HH:MM:SS'), CURRENT_DATE or CURRENT_TIME in UTC."""
+    var t = Int(external_call["time", Int64, Int](0))
+    var days = t // 86400
+    var secs = t - days * 86400
+    # Civil-from-days (Howard Hinnant)
+    var z = days + 719468
+    var era = (z if z >= 0 else z - 146096) // 146097
+    var doe = z - era * 146097
+    var yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    var y = yoe + era * 400
+    var doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    var mp = (5 * doy + 2) // 153
+    var d = doy - (153 * mp + 2) // 5 + 1
+    var m = mp + 3 if mp < 10 else mp - 9
+    if m <= 2:
+        y += 1
+    var date = String(y) + "-" + _pad2(m) + "-" + _pad2(d)
+    var time = _pad2(secs // 3600) + ":" + _pad2((secs // 60) % 60) + ":" + _pad2(secs % 60)
+    if kind == "CURRENT_DATE":
+        return date
+    if kind == "CURRENT_TIME":
+        return time
+    return date + " " + time
+
+
+def _table_def_from_ast(ct: CreateTableStmt, btree_idx: Int, sql: String) -> TableDef:
+    """ Builds a TableDef (with its original DDL text) from a parsed CREATE TABLE."""
+    var tbl_def = TableDef(ct.table_name, btree_idx)
+    for i in range(len(ct.columns)):
+        tbl_def.add_column(ct.columns[i])
+    tbl_def.sql = sql
+    tbl_def.has_check = len(ct.check_exprs) > 0
+    tbl_def.autoincrement = ct.autoincrement
+    tbl_def.auto_indexes = ct.auto_indexes.copy()
+    return tbl_def^
+
+
+def _replace_qualified_ref(sql: String, tag: String, replacement: String) -> String:
+    """ Replaces occurrences of `tag` (e.g. `NEW.col`) outside string literals, matching whole
+    identifiers only, copying the remaining text as UTF-8 byte ranges."""
+    var b = sql.as_bytes()
+    var t = tag.as_bytes()
+    var n = len(b)
+    var res = String()
+    var seg = 0
+    var i = 0
+    while i < n:
+        if b[i] == 39:  # skip '...'
+            i += 1
+            while i < n:
+                if b[i] == 39:
+                    if i + 1 < n and b[i + 1] == 39:
+                        i += 2
+                        continue
+                    break
+                i += 1
+            i += 1
+            continue
+        var matched = i + len(t) <= n
+        if matched:
+            for k in range(len(t)):
+                var x = b[i + k]
+                var y = t[k]
+                if x >= 97 and x <= 122:
+                    x -= 32
+                if y >= 97 and y <= 122:
+                    y -= 32
+                if x != y:
+                    matched = False
+                    break
+        if matched and i > 0:
+            var p = b[i - 1]
+            if (p >= 65 and p <= 90) or (p >= 97 and p <= 122) or (p >= 48 and p <= 57) or p == 95 or p == 46:
+                matched = False
+        if matched and i + len(t) < n:
+            var q = b[i + len(t)]
+            if (q >= 65 and q <= 90) or (q >= 97 and q <= 122) or (q >= 48 and q <= 57) or q == 95:
+                matched = False
+        if matched:
+            res += String(StringSlice(unsafe_from_utf8=b[seg:i])) + replacement
+            i += len(t)
+            seg = i
+        else:
+            i += 1
+    if seg < n:
+        res += String(StringSlice(unsafe_from_utf8=b[seg:n]))
+    return res^

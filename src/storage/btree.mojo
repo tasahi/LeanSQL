@@ -30,7 +30,11 @@ struct MemBTree(ImplicitlyCopyable, Copyable, Movable):
         """ Inserts or updates a cell with `rowid` maintaining sorted order."""
         var cell = TableLeafCell(rowid, payload)
         var n = len(self._cells)
-        
+        if n == 0 or self._cells[n - 1].rowid < rowid:
+            # Fast path: appending in rowid order (bulk loads, auto-increment inserts)
+            self._cells.append(cell^)
+            return
+
         # Binary search / insertion index
         var low = 0
         var high = n
@@ -46,37 +50,45 @@ struct MemBTree(ImplicitlyCopyable, Copyable, Movable):
             self._cells[low] = cell^
         else:
             # Insert at sorted position
-            var new_cells = List[TableLeafCell]()
-            for i in range(low):
-                new_cells.append(self._cells[i].copy())
-            new_cells.append(cell^)
-            for i in range(low, n):
-                new_cells.append(self._cells[i].copy())
-            self._cells = new_cells^
+            self._cells.insert(low, cell^)
+
+    def _position(self, rowid: Int64) -> Int:
+        """ Binary search: index of `rowid` in the sorted cell list, or -1."""
+        var low = 0
+        var high = len(self._cells)
+        while low < high:
+            var mid = (low + high) // 2
+            if self._cells[mid].rowid < rowid:
+                low = mid + 1
+            else:
+                high = mid
+        if low < len(self._cells) and self._cells[low].rowid == rowid:
+            return low
+        return -1
 
     def delete(mut self, rowid: Int64) -> Bool:
         """ Removes a row by `rowid`. Returns True if found and deleted."""
-        var idx = -1
-        for i in range(len(self._cells)):
-            if self._cells[i].rowid == rowid:
-                idx = i
-                break
+        var idx = self._position(rowid)
         if idx < 0:
             return False
-
-        var new_cells = List[TableLeafCell]()
-        for i in range(len(self._cells)):
-            if i != idx:
-                new_cells.append(self._cells[i].copy())
-        self._cells = new_cells^
+        _ = self._cells.pop(idx)
         return True
 
     def find(self, rowid: Int64) -> Optional[TableLeafCell]:
         """ Finds a cell by exact rowid."""
-        for i in range(len(self._cells)):
-            if self._cells[i].rowid == rowid:
-                return Optional(self._cells[i].copy())
-        return None
+        var idx = self._position(rowid)
+        if idx < 0:
+            return None
+        return Optional(self._cells[idx].copy())
+
+    def contains(self, rowid: Int64) -> Bool:
+        return self._position(rowid) >= 0
+
+    def max_rowid(self) -> Int64:
+        """ Largest rowid in the tree, or 0 when empty."""
+        if len(self._cells) == 0:
+            return 0
+        return self._cells[len(self._cells) - 1].rowid
 
     def cell_count(self) -> Int:
         """ Returns the total number of records in this B-Tree."""

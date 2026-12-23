@@ -1,6 +1,7 @@
 """ Phase 2 Verification: Multi-Page B-Tree & Overflow Page Persistence."""
 
 from tests.harness import TestHarness
+from src.vfs.vfs_os import VFS
 from src.core.types import *
 from src.engine.row import Value
 from src.engine.connection import connect
@@ -11,6 +12,14 @@ from src.storage.btree_cell import (
 )
 from src.ext.crypto import hex_encode
 
+
+
+def _remove_db_files(path: String) raises:
+    """ Starts each run from a fresh database (and drops any -wal/-shm left by a previous run)."""
+    var vfs = VFS()
+    for suffix in ["", "-wal", "-shm", "-leansql-tmp"]:
+        if vfs.file_exists(path + suffix):
+            vfs.delete_file(path + suffix)
 
 def run_multipage_overflow_tests(mut h: TestHarness) raises:
     print("\n=======================================================")
@@ -57,6 +66,7 @@ def run_multipage_overflow_tests(mut h: TestHarness) raises:
 
     # 3. Multi-page B-Tree + Overflow disk persistence (260 rows + 10 KB BLOB)
     var db_path = "suite29_multipage.db"
+    _remove_db_files(db_path)
     var db = connect(db_path)
     _ = db.execute("CREATE TABLE items (id INT, label TEXT)")
     _ = db.execute("CREATE TABLE assets (id INT, data BLOB)")

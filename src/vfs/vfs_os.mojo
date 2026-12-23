@@ -107,6 +107,44 @@ struct MemFile(Movable):
         return self._lock_level
 
 
+# SQLite-compatible POSIX advisory lock bytes (see os_unix.c): every SQLite process and LeanSQL
+# coordinate through fcntl() byte-range locks at these offsets of the database file.
+comptime PENDING_BYTE: Int = 0x40000000
+comptime RESERVED_BYTE: Int = PENDING_BYTE + 1
+comptime SHARED_FIRST: Int = PENDING_BYTE + 2
+comptime SHARED_SIZE: Int = 510
+comptime F_GETLK: c_int = 5
+comptime F_SETLK: c_int = 6
+comptime F_RDLCK: Int = 0
+comptime F_WRLCK: Int = 1
+comptime F_UNLCK: Int = 2
+comptime BUSY_TIMEOUT_MS: Int = 5000
+
+
+def _fcntl_lock(fd: Int, cmd: c_int, lock_type: Int, start: Int, length: Int, mut out_type: Int) -> Bool:
+    """ Calls fcntl(fd, cmd, struct flock*) (Linux layout: short,short,off_t,off_t,pid_t)."""
+    var fl = List[UInt8](capacity=32)
+    for _ in range(32):
+        fl.append(0)
+    fl[0] = UInt8(lock_type & 0xFF)
+    fl[1] = UInt8((lock_type >> 8) & 0xFF)
+    # l_whence = SEEK_SET (0)
+    for i in range(8):
+        fl[8 + i] = UInt8((start >> (8 * i)) & 0xFF)
+        fl[16 + i] = UInt8((length >> (8 * i)) & 0xFF)
+    var ptr = Pointer[NoneType, MutAnyOrigin](unsafe_from_address=Int(fl.unsafe_ptr()))
+    var res = external_call["fcntl", c_int, c_int, c_int, Pointer[NoneType, MutAnyOrigin], num_fixed_args=2](
+        c_int(fd), cmd, ptr
+    )
+    out_type = Int(fl[0]) | (Int(fl[1]) << 8)
+    _ = fl^
+    return Int(res) == 0
+
+
+def _sleep_ms(ms: Int):
+    _ = external_call["usleep", c_int, c_int](c_int(ms * 1000))
+
+
 struct DiskFile(Movable):
     """POSIX file descriptor wrapper."""
     var _fd: Int
@@ -167,6 +205,24 @@ struct DiskFile(Movable):
         )
         return n_written
 
+    def write_all[origin: Origin](self, offset: Int64, amount: Int, p_src: Pointer[UInt8, origin]) raises:
+        """ Writes exactly `amount` bytes at `offset`, retrying short writes; raises on I/O errors."""
+        var done = 0
+        while done < amount:
+            var n = self.write(offset + Int64(done), amount - done, Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(p_src) + done))
+            if n <= 0:
+                raise Error("disk I/O error: short write to " + self._path)
+            done += n
+
+    def read_all[origin: Origin[mut=True]](self, offset: Int64, amount: Int, p_dest: Pointer[UInt8, origin]) raises:
+        """ Reads exactly `amount` bytes at `offset`, retrying short reads; raises on I/O errors."""
+        var done = 0
+        while done < amount:
+            var n = self.read(offset + Int64(done), amount - done, Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(p_dest) + done))
+            if n <= 0:
+                raise Error("disk I/O error: short read from " + self._path)
+            done += n
+
     def truncate(self, size: Int64) raises:
         """Truncates file to `size` bytes."""
         var res = external_call["ftruncate", c_int, c_int, c_long](
@@ -199,6 +255,58 @@ struct DiskFile(Movable):
         if self._fd >= 0:
             _ = external_call["close", c_int, c_int](c_int(self._fd))
             self._fd = -1
+
+    def _setlk(self, lock_type: Int, start: Int, length: Int) -> Bool:
+        var ignored = 0
+        return _fcntl_lock(self._fd, F_SETLK, lock_type, start, length, ignored)
+
+    def _setlk_retry(self, lock_type: Int, start: Int, length: Int) -> Bool:
+        """ Non-blocking lock attempt retried for up to BUSY_TIMEOUT_MS (SQLite's busy timeout)."""
+        var waited = 0
+        while True:
+            if self._setlk(lock_type, start, length):
+                return True
+            if waited >= BUSY_TIMEOUT_MS:
+                return False
+            _sleep_ms(10)
+            waited += 10
+
+    def os_lock_shared(mut self) -> Bool:
+        """ SQLite SHARED lock: read-lock PENDING, read-lock the SHARED range, drop PENDING."""
+        if not self._setlk_retry(F_RDLCK, PENDING_BYTE, 1):
+            return False
+        var ok = self._setlk_retry(F_RDLCK, SHARED_FIRST, SHARED_SIZE)
+        _ = self._setlk(F_UNLCK, PENDING_BYTE, 1)
+        if ok:
+            self._lock_level = SHARED_LOCK
+        return ok
+
+    def os_lock_exclusive(mut self) -> Bool:
+        """ SQLite EXCLUSIVE lock via SHARED -> RESERVED -> PENDING -> EXCLUSIVE."""
+        if self._lock_level < SHARED_LOCK and not self.os_lock_shared():
+            return False
+        if not self._setlk_retry(F_WRLCK, RESERVED_BYTE, 1):
+            return False
+        self._lock_level = RESERVED_LOCK
+        if not self._setlk_retry(F_WRLCK, PENDING_BYTE, 1):
+            return False
+        self._lock_level = PENDING_LOCK
+        if not self._setlk_retry(F_WRLCK, SHARED_FIRST, SHARED_SIZE):
+            return False
+        self._lock_level = EXCLUSIVE_LOCK
+        return True
+
+    def os_unlock(mut self):
+        """ Releases every SQLite lock byte held through this file."""
+        _ = self._setlk(F_UNLCK, PENDING_BYTE, 2 + SHARED_SIZE)
+        self._lock_level = NO_LOCK
+
+    def os_reserved_lock_held_elsewhere(self) -> Bool:
+        """ True when another process holds RESERVED or higher (a writer is mid-transaction)."""
+        var lt = F_UNLCK
+        if not _fcntl_lock(self._fd, F_GETLK, F_WRLCK, RESERVED_BYTE, 1, lt):
+            return False
+        return lt != F_UNLCK
 
     def lock(mut self, lock_level: Int) -> Bool:
         """Simulates POSIX locking transitions."""
@@ -242,6 +350,18 @@ struct VFS:
         var res = external_call["unlink", c_int, Pointer[c_char, ImmutAnyOrigin]](c_path)
         if Int(res) != 0:
             raise Error("unlink failed for file: " + path)
+
+    def rename_file(self, old_path: String, new_path: String) raises:
+        """Atomically replaces `new_path` with `old_path` (POSIX rename)."""
+        var old_buf = _make_c_path(old_path)
+        var new_buf = _make_c_path(new_path)
+        var c_old = Pointer[c_char, ImmutAnyOrigin](unsafe_from_address=Int(old_buf.unsafe_ptr()))
+        var c_new = Pointer[c_char, ImmutAnyOrigin](unsafe_from_address=Int(new_buf.unsafe_ptr()))
+        var res = external_call["rename", c_int, Pointer[c_char, ImmutAnyOrigin], Pointer[c_char, ImmutAnyOrigin]](c_old, c_new)
+        _ = old_buf^
+        _ = new_buf^
+        if Int(res) != 0:
+            raise Error("rename failed: " + old_path + " -> " + new_path)
 
     def file_exists(self, path: String) -> Bool:
         """Returns True if the file exists."""

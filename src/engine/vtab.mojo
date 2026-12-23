@@ -7,55 +7,52 @@ Implements the SQLite3 Virtual Table architecture in pure Mojo:
 - Dynamic Library loader (std.ffi dlopen/dlsym wrapper)
 """
 
-from std.ffi import external_call, c_char
-from std.memory import Pointer
+from std.ffi import external_call, c_char, OwnedDLHandle, RTLD
+from std.memory import Pointer, ArcPointer
 from src.core.types import *
 from src.engine.row import Value, Row
 from src.core.utf import nocase_compare
 
 
 struct DynamicLibrary(ImplicitlyCopyable, Copyable, Movable):
-    """ Safe abstraction for dynamic library loading using platform dlopen/dlsym."""
-    var handle_addr: Int
+    """ Safe abstraction for dynamic library loading (std.ffi.OwnedDLHandle: dlopen/dlsym).
+
+    Uses the standard library's loader rather than raw `external_call["dlopen"]`, whose
+    declaration conflicts with the one the Mojo Python runtime uses (that conflict broke
+    `mojo build --emit shared-lib` for leansql.so and any program also using Python)."""
+    var handle: ArcPointer[OwnedDLHandle]
+    var handle_addr: Int  # non-zero while the library is loaded
     var path: String
 
     def __init__(out self, path: String, flags: Int32 = 2) raises: # RTLD_NOW = 2
         self.path = path
-        var path_bytes = path.as_bytes()
-        var path_ptr = path_bytes.unsafe_ptr()
-        var h = external_call["dlopen", Pointer[NoneType, MutAnyOrigin]](path_ptr, flags)
-        self.handle_addr = Int(h)
-        if self.handle_addr == 0:
-            var err_ptr = external_call["dlerror", Pointer[c_char, ImmutAnyOrigin]]()
-            var err_msg = "Failed to load dynamic library: " + path
-            if Int(err_ptr) != 0:
-                var s = String(err_ptr)
-                err_msg += " (" + s + ")"
-            raise Error(err_msg)
+        try:
+            self.handle = ArcPointer(OwnedDLHandle(path, RTLD.NOW))
+        except e:
+            raise Error("Failed to load dynamic library: " + path + " (" + String(e) + ")")
+        self.handle_addr = 1
 
     def __init__(out self, *, copy: Self):
+        self.handle = copy.handle
         self.handle_addr = copy.handle_addr
         self.path = copy.path
 
     def __init__(out self, *, deinit move: Self):
+        self.handle = move.handle^
         self.handle_addr = move.handle_addr
         self.path = move.path^
 
     def get_symbol_addr(self, symbol_name: String) raises -> Int:
-        var sym_bytes = symbol_name.as_bytes()
-        var sym_ptr = sym_bytes.unsafe_ptr()
-        var h = Pointer[NoneType, MutAnyOrigin](unsafe_from_address=self.handle_addr)
-        var s = external_call["dlsym", Pointer[NoneType, MutAnyOrigin]](h, sym_ptr)
-        var addr = Int(s)
-        if addr == 0:
+        if self.handle_addr == 0:
+            raise Error("Library is closed: " + self.path)
+        var sym = self.handle[].get_symbol[NoneType](symbol_name)
+        if not sym:
             raise Error("Symbol not found: " + symbol_name)
-        return addr
+        return Int(sym.value())
 
     def close(mut self):
-        if self.handle_addr != 0:
-            var h = Pointer[NoneType, MutAnyOrigin](unsafe_from_address=self.handle_addr)
-            _ = external_call["dlclose", Int32](h)
-            self.handle_addr = 0
+        # The handle is released (dlclose) when the last copy of this library is destroyed.
+        self.handle_addr = 0
 
 
 struct IndexConstraint(ImplicitlyCopyable, Copyable, Movable):

@@ -16,6 +16,7 @@ Implements:
 from std.memory import Pointer
 from src.core.types import *
 from src.vfs import MemFile, VFS
+from src.vfs.vfs_os import DiskFile
 
 # Rollback Journal 8-byte magic: 0xd9d505f920a163d7
 comptime JOURNAL_MAGIC_0 = 0xD9
@@ -216,54 +217,105 @@ def _read_u32_be(buf: List[UInt8], off: Int) -> UInt32:
     )
 
 
-def write_wal_file(db_path: String, page_size: Int, frames: List[WalFrame]) raises:
-    """ Writes WAL header and frames to `<db_path>-wal` and index header to `<db_path>-shm`."""
+comptime WAL_MAGIC_BE: UInt32 = 0x377F0683
+
+
+def _wal_checksum(buf: List[UInt8], start: Int, length: Int, big_endian: Bool, mut s1: UInt32, mut s2: UInt32):
+    """ SQLite WAL checksum (walChecksumBytes): Fibonacci-weighted sums over 32-bit word pairs."""
+    var i = start
+    var end = start + length
+    while i + 8 <= end:
+        var x0: UInt32
+        var x1: UInt32
+        if big_endian:
+            x0 = _read_u32_be(buf, i)
+            x1 = _read_u32_be(buf, i + 4)
+        else:
+            x0 = (UInt32(buf[i + 3]) << 24) | (UInt32(buf[i + 2]) << 16) | (UInt32(buf[i + 1]) << 8) | UInt32(buf[i])
+            x1 = (UInt32(buf[i + 7]) << 24) | (UInt32(buf[i + 6]) << 16) | (UInt32(buf[i + 5]) << 8) | UInt32(buf[i + 4])
+        s1 = s1 + x0 + s2
+        s2 = s2 + x1 + s1
+        i += 8
+
+
+def write_wal_file(db_path: String, page_size: Int, frames: List[WalFrame], salt1: UInt32 = 0x12345678) raises:
+    """ Writes a valid single-transaction WAL to `<db_path>-wal` (atomically, via a temp file).
+
+    Frames carry correct salts and a cumulative checksum, and the last frame is the commit
+    frame, so both LeanSQL and SQLite apply them only when the whole WAL is intact."""
     var vfs = VFS()
     var wal_path = db_path + "-wal"
-    var shm_path = db_path + "-shm"
+    var tmp_path = wal_path + "-leansql-tmp"
+    var salt2: UInt32 = salt1 * 2654435761 + 0x9E3779B9
 
     var wal_buf = List[UInt8](capacity=WAL_HEADER_SIZE + len(frames) * (WAL_FRAME_HEADER_SIZE + page_size))
-    _append_u32_be(wal_buf, WAL_MAGIC_LE)
+    _append_u32_be(wal_buf, WAL_MAGIC_BE)
     _append_u32_be(wal_buf, 3007000)  # WAL format version
     _append_u32_be(wal_buf, UInt32(page_size))
     _append_u32_be(wal_buf, 0)  # checkpoint sequence
-    _append_u32_be(wal_buf, 0x12345678)  # salt-1
-    _append_u32_be(wal_buf, 0x9ABCDEF0)  # salt-2
-    _append_u32_be(wal_buf, 0)  # checksum-1
-    _append_u32_be(wal_buf, 0)  # checksum-2
+    _append_u32_be(wal_buf, salt1)
+    _append_u32_be(wal_buf, salt2)
+    var s1: UInt32 = 0
+    var s2: UInt32 = 0
+    _wal_checksum(wal_buf, 0, 24, True, s1, s2)
+    _append_u32_be(wal_buf, s1)
+    _append_u32_be(wal_buf, s2)
 
     for i in range(len(frames)):
+        var hdr_off = len(wal_buf)
         _append_u32_be(wal_buf, frames[i].pgno)
-        _append_u32_be(wal_buf, frames[i].db_size_after_commit)
-        _append_u32_be(wal_buf, 0x12345678)  # salt-1
-        _append_u32_be(wal_buf, 0x9ABCDEF0)  # salt-2
-        _append_u32_be(wal_buf, 0)  # checksum-1
-        _append_u32_be(wal_buf, 0)  # checksum-2
+        var commit_size = frames[i].db_size_after_commit if i == len(frames) - 1 else UInt32(0)
+        _append_u32_be(wal_buf, commit_size)
+        _append_u32_be(wal_buf, salt1)
+        _append_u32_be(wal_buf, salt2)
+        _append_u32_be(wal_buf, 0)  # checksum placeholders
+        _append_u32_be(wal_buf, 0)
+        var data_off = len(wal_buf)
         for b in range(page_size):
             if b < len(frames[i].data):
                 wal_buf.append(frames[i].data[b])
             else:
                 wal_buf.append(0)
+        _wal_checksum(wal_buf, hdr_off, 8, True, s1, s2)
+        _wal_checksum(wal_buf, data_off, page_size, True, s1, s2)
+        var c_off = hdr_off + 16
+        wal_buf[c_off] = UInt8((s1 >> 24) & 0xFF)
+        wal_buf[c_off + 1] = UInt8((s1 >> 16) & 0xFF)
+        wal_buf[c_off + 2] = UInt8((s1 >> 8) & 0xFF)
+        wal_buf[c_off + 3] = UInt8(s1 & 0xFF)
+        wal_buf[c_off + 4] = UInt8((s2 >> 24) & 0xFF)
+        wal_buf[c_off + 5] = UInt8((s2 >> 16) & 0xFF)
+        wal_buf[c_off + 6] = UInt8((s2 >> 8) & 0xFF)
+        wal_buf[c_off + 7] = UInt8(s2 & 0xFF)
 
-    var wf = vfs.open_disk(wal_path, read_only=False, create=True)
-    _ = wf.write(0, len(wal_buf), wal_buf.unsafe_ptr())
+    if vfs.file_exists(tmp_path):
+        vfs.delete_file(tmp_path)
+    var wf = vfs.open_disk(tmp_path, read_only=False, create=True)
+    wf.truncate(0)
+    wf.write_all(0, len(wal_buf), wal_buf.unsafe_ptr())
+    wf.sync()
     wf.close()
+    vfs.rename_file(tmp_path, wal_path)
 
-    # Write -shm index header (32 bytes: magic, version, frame_count, page_size, reserved)
+
+def write_empty_shm(db_path: String) raises:
+    """ Writes a zeroed `<db_path>-shm`. An all-zero wal-index header is never valid, so any
+    reader (LeanSQL or SQLite) rebuilds the index from the WAL instead of trusting stale data."""
+    var vfs = VFS()
+    var shm_path = db_path + "-shm"
     var shm_buf = List[UInt8](capacity=32)
-    _append_u32_be(shm_buf, WAL_MAGIC_LE)
-    _append_u32_be(shm_buf, 3007000)
-    _append_u32_be(shm_buf, UInt32(len(frames)))
-    _append_u32_be(shm_buf, UInt32(page_size))
-    for _ in range(16):
+    for _ in range(32):
         shm_buf.append(0)
     var sf = vfs.open_disk(shm_path, read_only=False, create=True)
-    _ = sf.write(0, len(shm_buf), shm_buf.unsafe_ptr())
+    sf.truncate(0)
+    sf.write_all(0, len(shm_buf), shm_buf.unsafe_ptr())
     sf.close()
 
 
 def read_wal_frames(db_path: String, page_size: Int) raises -> List[WalFrame]:
-    """ Reads committed WAL frames from `<db_path>-wal` if it exists."""
+    """ Returns the committed frames of `<db_path>-wal`, validated the way SQLite recovery does:
+    frames must match the header salts and continue the checksum chain, and only frames up to
+    the last commit frame (non-zero db size) are returned. Anything else is ignored."""
     var frames = List[WalFrame]()
     var vfs = VFS()
     var wal_path = db_path + "-wal"
@@ -279,21 +331,187 @@ def read_wal_frames(db_path: String, page_size: Int) raises -> List[WalFrame]:
     var buf = List[UInt8](capacity=sz)
     for _ in range(sz):
         buf.append(0)
-    _ = wf.read(0, sz, buf.unsafe_ptr())
+    wf.read_all(0, sz, buf.unsafe_ptr())
     wf.close()
 
-    if _read_u32_be(buf, 0) != WAL_MAGIC_LE:
+    var magic = _read_u32_be(buf, 0)
+    if magic != WAL_MAGIC_LE and magic != WAL_MAGIC_BE:
         return frames^
+    var big_endian = magic == WAL_MAGIC_BE
+    if Int(_read_u32_be(buf, 8)) != page_size:
+        return frames^
+    var s1: UInt32 = 0
+    var s2: UInt32 = 0
+    _wal_checksum(buf, 0, 24, big_endian, s1, s2)
+    if s1 != _read_u32_be(buf, 24) or s2 != _read_u32_be(buf, 28):
+        return frames^
+    var salt1 = _read_u32_be(buf, 16)
+    var salt2 = _read_u32_be(buf, 20)
 
+    var pending = List[WalFrame]()
     var frame_stride = WAL_FRAME_HEADER_SIZE + page_size
     var off = WAL_HEADER_SIZE
     while off + frame_stride <= sz:
         var pgno = _read_u32_be(buf, off)
         var db_sz = _read_u32_be(buf, off + 4)
+        if pgno == 0 or _read_u32_be(buf, off + 8) != salt1 or _read_u32_be(buf, off + 12) != salt2:
+            break
+        _wal_checksum(buf, off, 8, big_endian, s1, s2)
+        _wal_checksum(buf, off + WAL_FRAME_HEADER_SIZE, page_size, big_endian, s1, s2)
+        if s1 != _read_u32_be(buf, off + 16) or s2 != _read_u32_be(buf, off + 20):
+            break
         var data = List[UInt8](capacity=page_size)
         for b in range(page_size):
             data.append(buf[off + WAL_FRAME_HEADER_SIZE + b])
-        frames.append(WalFrame(pgno, db_sz, data))
+        pending.append(WalFrame(pgno, db_sz, data))
+        if db_sz != 0:
+            for k in range(len(pending)):
+                frames.append(pending[k].copy())
+            pending = List[WalFrame]()
         off += frame_stride
 
     return frames^
+
+
+# === SQLite rollback journal (`<db>-journal`) used for crash-safe in-place writes ===
+
+comptime JOURNAL_SECTOR_SIZE = 512
+
+
+def _journal_cksum(init: UInt32, data: List[UInt8], off: Int, page_size: Int) -> UInt32:
+    """ pager_cksum(): the nonce plus every 200th byte of the page, counted from the end."""
+    var ck = init
+    var i = page_size - 200
+    while i > 0:
+        ck = ck + UInt32(data[off + i])
+        i -= 200
+    return ck
+
+
+def write_rollback_journal(db_path: String, image: List[UInt8], page_size: Int, nonce: UInt32) raises:
+    """ Writes `<db_path>-journal` holding every page of `image` (the database's current content)
+    in SQLite's format and fsyncs it. The record count is written in a second, separately synced
+    step, so a torn journal is never replayed."""
+    var vfs = VFS()
+    var path = db_path + "-journal"
+    var n_pages = len(image) // page_size
+    var buf = List[UInt8](capacity=JOURNAL_SECTOR_SIZE + n_pages * (page_size + 8))
+    buf.append(JOURNAL_MAGIC_0)
+    buf.append(JOURNAL_MAGIC_1)
+    buf.append(JOURNAL_MAGIC_2)
+    buf.append(JOURNAL_MAGIC_3)
+    buf.append(JOURNAL_MAGIC_4)
+    buf.append(JOURNAL_MAGIC_5)
+    buf.append(JOURNAL_MAGIC_6)
+    buf.append(JOURNAL_MAGIC_7)
+    _append_u32_be(buf, 0)  # nRec: filled in after the records are durable
+    _append_u32_be(buf, nonce)
+    _append_u32_be(buf, UInt32(n_pages))
+    _append_u32_be(buf, UInt32(JOURNAL_SECTOR_SIZE))
+    _append_u32_be(buf, UInt32(page_size))
+    while len(buf) < JOURNAL_SECTOR_SIZE:
+        buf.append(0)
+    for p in range(n_pages):
+        _append_u32_be(buf, UInt32(p + 1))
+        var off = p * page_size
+        for b in range(page_size):
+            buf.append(image[off + b])
+        _append_u32_be(buf, _journal_cksum(nonce, image, off, page_size))
+    var jf = vfs.open_disk(path, read_only=False, create=True)
+    jf.truncate(0)
+    jf.write_all(0, len(buf), buf.unsafe_ptr())
+    jf.sync()
+    var n_rec = List[UInt8]()
+    _append_u32_be(n_rec, UInt32(n_pages))
+    jf.write_all(8, 4, n_rec.unsafe_ptr())
+    jf.sync()
+    jf.close()
+
+
+def journal_is_nonempty(db_path: String) -> Bool:
+    var vfs = VFS()
+    var path = db_path + "-journal"
+    if not vfs.file_exists(path):
+        return False
+    try:
+        var jf = vfs.open_disk(path, read_only=True, create=False)
+        var sz = jf.file_size()
+        jf.close()
+        return sz > 0
+    except:
+        return False
+
+
+def playback_hot_journal(db_path: String, mut db_file: DiskFile) raises:
+    """ Rolls a hot `<db_path>-journal` back into the database (caller holds an EXCLUSIVE lock),
+    exactly like SQLite's pager_playback(), then deletes the journal."""
+    var vfs = VFS()
+    var path = db_path + "-journal"
+    var jf = vfs.open_disk(path, read_only=True, create=False)
+    var sz = Int(jf.file_size())
+    var buf = List[UInt8](capacity=sz)
+    for _ in range(sz):
+        buf.append(0)
+    if sz > 0:
+        jf.read_all(0, sz, buf.unsafe_ptr())
+    jf.close()
+    # A journal is a sequence of segments, each a sector-aligned header followed by its page
+    # records (SQLite starts a new segment every time it syncs the journal mid-transaction).
+    var magic = List[UInt8]()
+    magic.append(JOURNAL_MAGIC_0)
+    magic.append(JOURNAL_MAGIC_1)
+    magic.append(JOURNAL_MAGIC_2)
+    magic.append(JOURNAL_MAGIC_3)
+    magic.append(JOURNAL_MAGIC_4)
+    magic.append(JOURNAL_MAGIC_5)
+    magic.append(JOURNAL_MAGIC_6)
+    magic.append(JOURNAL_MAGIC_7)
+    var hdr_off = 0
+    var first = True
+    var orig_pages = 0
+    var page_size = 0
+    var sector = JOURNAL_SECTOR_SIZE
+    var replayed = False
+    var done = False
+    while not done and hdr_off + 28 <= sz:
+        for i in range(8):
+            if buf[hdr_off + i] != magic[i]:
+                done = True
+        if done:
+            break
+        var n_rec = Int(_read_u32_be(buf, hdr_off + 8))
+        var nonce = _read_u32_be(buf, hdr_off + 12)
+        if first:
+            orig_pages = Int(_read_u32_be(buf, hdr_off + 16))
+            sector = Int(_read_u32_be(buf, hdr_off + 20))
+            page_size = Int(_read_u32_be(buf, hdr_off + 24))
+            if sector < 32 or sector > 65536:
+                sector = JOURNAL_SECTOR_SIZE
+            if page_size < 512 or page_size > 65536:
+                break
+            first = False
+        var rec_size = page_size + 8
+        var off = hdr_off + sector
+        if n_rec == 0xFFFFFFFF:
+            n_rec = (sz - off) // rec_size
+        if n_rec == 0:
+            break
+        for _ in range(n_rec):
+            if off + rec_size > sz:
+                done = True
+                break
+            var pgno = Int(_read_u32_be(buf, off))
+            if _journal_cksum(nonce, buf, off + 4, page_size) != _read_u32_be(buf, off + 4 + page_size):
+                done = True  # torn record: the rest of the journal was never synced
+                break
+            if pgno >= 1:
+                db_file.write_all(Int64(pgno - 1) * Int64(page_size), page_size, Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr()) + off + 4))
+                replayed = True
+            off += rec_size
+        # next segment header starts at the next sector boundary
+        hdr_off = ((off + sector - 1) // sector) * sector
+    if not first and page_size > 0:
+        db_file.truncate(Int64(orig_pages) * Int64(page_size))
+        db_file.sync()
+    _ = replayed
+    vfs.delete_file(path)

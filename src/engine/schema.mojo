@@ -18,6 +18,10 @@ struct ColumnDef(ImplicitlyCopyable, Copyable, Movable):
     var has_default: Bool
     var default_value: Value
     var not_null: Bool
+    var decl_type: String
+    var collation: String
+    var is_rowid_alias: Bool
+    var default_expr_sql: String  # non-empty when DEFAULT is an expression (evaluated per insert)
 
     def __init__( out self, name: String, type_affinity: Int = SQLITE_TEXT,
             is_primary_key: Bool = False, has_default: Bool = False,
@@ -28,6 +32,10 @@ struct ColumnDef(ImplicitlyCopyable, Copyable, Movable):
         self.has_default = has_default
         self.default_value = default_value.copy()
         self.not_null = not_null
+        self.decl_type = ""
+        self.collation = ""
+        self.is_rowid_alias = False
+        self.default_expr_sql = ""
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -36,6 +44,10 @@ struct ColumnDef(ImplicitlyCopyable, Copyable, Movable):
         self.has_default = copy.has_default
         self.default_value = copy.default_value.copy()
         self.not_null = copy.not_null
+        self.decl_type = copy.decl_type
+        self.collation = copy.collation
+        self.is_rowid_alias = copy.is_rowid_alias
+        self.default_expr_sql = copy.default_expr_sql
 
     def __init__(out self, *, deinit move: Self):
         self.name = move.name^
@@ -44,6 +56,10 @@ struct ColumnDef(ImplicitlyCopyable, Copyable, Movable):
         self.has_default = move.has_default
         self.default_value = move.default_value^
         self.not_null = move.not_null
+        self.decl_type = move.decl_type^
+        self.collation = move.collation^
+        self.is_rowid_alias = move.is_rowid_alias
+        self.default_expr_sql = move.default_expr_sql^
 
 
 struct TableDef(ImplicitlyCopyable, Copyable, Movable):
@@ -55,6 +71,10 @@ struct TableDef(ImplicitlyCopyable, Copyable, Movable):
     var is_virtual: Bool
     var virtual_module: String
     var virtual_args: String
+    var sql: String  # original CREATE TABLE text, as stored in sqlite_master
+    var has_check: Bool
+    var autoincrement: Bool
+    var auto_indexes: List[IndexDef]  # implicit UNIQUE / PRIMARY KEY indexes (sqlite_autoindex_*)
 
     def __init__(out self, name: String, btree_idx: Int, is_virtual: Bool = False,
             virtual_module: String = "", virtual_args: String = ""):
@@ -65,6 +85,10 @@ struct TableDef(ImplicitlyCopyable, Copyable, Movable):
         self.is_virtual = is_virtual
         self.virtual_module = virtual_module
         self.virtual_args = virtual_args
+        self.sql = ""
+        self.has_check = False
+        self.autoincrement = False
+        self.auto_indexes = List[IndexDef]()
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -74,6 +98,10 @@ struct TableDef(ImplicitlyCopyable, Copyable, Movable):
         self.is_virtual = copy.is_virtual
         self.virtual_module = copy.virtual_module
         self.virtual_args = copy.virtual_args
+        self.sql = copy.sql
+        self.has_check = copy.has_check
+        self.autoincrement = copy.autoincrement
+        self.auto_indexes = copy.auto_indexes.copy()
 
     def __init__(out self, *, deinit move: Self):
         self.name = move.name^
@@ -83,6 +111,10 @@ struct TableDef(ImplicitlyCopyable, Copyable, Movable):
         self.is_virtual = move.is_virtual
         self.virtual_module = move.virtual_module^
         self.virtual_args = move.virtual_args^
+        self.sql = move.sql^
+        self.has_check = move.has_check
+        self.autoincrement = move.autoincrement
+        self.auto_indexes = move.auto_indexes^
 
     def add_column(mut self, col: ColumnDef):
         self.columns.append(col)
@@ -95,32 +127,57 @@ struct TableDef(ImplicitlyCopyable, Copyable, Movable):
         return -1
 
     def primary_key_col_index(self) -> Int:
-        """ Returns the 0-indexed position of the PRIMARY KEY column, or -1."""
+        """ Returns the 0-indexed position of the first PRIMARY KEY column, or -1."""
         for i in range(len(self.columns)):
             if self.columns[i].is_primary_key:
                 return i
         return -1
 
+    def rowid_alias_index(self) -> Int:
+        """ Returns the column that aliases the rowid (an INTEGER PRIMARY KEY), or -1."""
+        for i in range(len(self.columns)):
+            if self.columns[i].is_rowid_alias:
+                return i
+        return -1
+
     def to_sql(self) -> String:
-        """ Reconstructs the canonical CREATE TABLE DDL string."""
-        var s = "CREATE TABLE " + self.name + " ("
+        """ Returns the CREATE TABLE text: the original DDL when known, else a reconstruction."""
+        if self.sql != "":
+            return self.sql
+        var s = "CREATE TABLE " + quote_identifier(self.name) + " ("
         for i in range(len(self.columns)):
             if i > 0:
                 s += ", "
-            s += self.columns[i].name
-            var aff = self.columns[i].type_affinity
-            if aff == SQLITE_INTEGER:
-                s += " INT"
-            elif aff == SQLITE_FLOAT:
-                s += " REAL"
-            elif aff == SQLITE_BLOB:
-                s += " BLOB"
-            else:
-                s += " TEXT"
+            s += quote_identifier(self.columns[i].name)
+            if self.columns[i].decl_type != "":
+                s += " " + self.columns[i].decl_type
             if self.columns[i].is_primary_key:
                 s += " PRIMARY KEY"
+            if self.columns[i].not_null:
+                s += " NOT NULL"
         s += ")"
         return s
+
+
+def quote_identifier(name: String) -> String:
+    """ Double-quotes an SQL identifier when it is not a plain ASCII word."""
+    var b = name.as_bytes()
+    var plain = len(b) > 0 and not (b[0] >= 48 and b[0] <= 57)
+    for i in range(len(b)):
+        var c = b[i]
+        if not ((c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95):
+            plain = False
+            break
+    if plain:
+        return name
+    var res = String("\"")
+    var seg = 0
+    for i in range(len(b)):
+        if b[i] == 34:
+            res += String(StringSlice(unsafe_from_utf8=b[seg:i])) + "\"\""
+            seg = i + 1
+    res += String(StringSlice(unsafe_from_utf8=b[seg:len(b)])) + "\""
+    return res
 
 
 struct IndexDef(ImplicitlyCopyable, Copyable, Movable):
@@ -130,6 +187,9 @@ struct IndexDef(ImplicitlyCopyable, Copyable, Movable):
     var columns: List[String]
     var is_unique: Bool
     var btree_idx: Int
+    var sql: String  # original CREATE INDEX text; empty for sqlite_autoindex_* indexes
+    var collations: List[String]  # per key column; "" means the column's default collation
+    var is_auto: Bool
 
     def __init__(out self, name: String, table_name: String, is_unique: Bool, btree_idx: Int):
         self.name = name
@@ -137,6 +197,9 @@ struct IndexDef(ImplicitlyCopyable, Copyable, Movable):
         self.columns = List[String]()
         self.is_unique = is_unique
         self.btree_idx = btree_idx
+        self.sql = ""
+        self.collations = List[String]()
+        self.is_auto = False
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -144,6 +207,9 @@ struct IndexDef(ImplicitlyCopyable, Copyable, Movable):
         self.columns = copy.columns.copy()
         self.is_unique = copy.is_unique
         self.btree_idx = copy.btree_idx
+        self.sql = copy.sql
+        self.collations = copy.collations.copy()
+        self.is_auto = copy.is_auto
 
     def __init__(out self, *, deinit move: Self):
         self.name = move.name^
@@ -151,6 +217,9 @@ struct IndexDef(ImplicitlyCopyable, Copyable, Movable):
         self.columns = move.columns^
         self.is_unique = move.is_unique
         self.btree_idx = move.btree_idx
+        self.sql = move.sql^
+        self.collations = move.collations^
+        self.is_auto = move.is_auto
 
 
 struct ViewDef(ImplicitlyCopyable, Copyable, Movable):
@@ -170,6 +239,32 @@ struct ViewDef(ImplicitlyCopyable, Copyable, Movable):
         self.sql = move.sql^
 
 
+struct RawMasterRow(ImplicitlyCopyable, Copyable, Movable):
+    """ A sqlite_master entry LeanSQL does not interpret (e.g. a virtual table) and writes back verbatim."""
+    var type_name: String
+    var name: String
+    var tbl_name: String
+    var sql: String
+
+    def __init__(out self, type_name: String, name: String, tbl_name: String, sql: String):
+        self.type_name = type_name
+        self.name = name
+        self.tbl_name = tbl_name
+        self.sql = sql
+
+    def __init__(out self, *, copy: Self):
+        self.type_name = copy.type_name
+        self.name = copy.name
+        self.tbl_name = copy.tbl_name
+        self.sql = copy.sql
+
+    def __init__(out self, *, deinit move: Self):
+        self.type_name = move.type_name^
+        self.name = move.name^
+        self.tbl_name = move.tbl_name^
+        self.sql = move.sql^
+
+
 struct SchemaCatalog(ImplicitlyCopyable, Copyable, Movable):
     """ Central metadata catalog for all tables, indexes, and views in a database."""
     var tables: List[TableDef]
@@ -177,6 +272,7 @@ struct SchemaCatalog(ImplicitlyCopyable, Copyable, Movable):
     var views: List[ViewDef]
     var triggers: List[TriggerDef]
     var user_version: Int64
+    var extra_master_rows: List[RawMasterRow]
 
     def __init__(out self):
         self.tables = List[TableDef]()
@@ -184,6 +280,7 @@ struct SchemaCatalog(ImplicitlyCopyable, Copyable, Movable):
         self.views = List[ViewDef]()
         self.triggers = List[TriggerDef]()
         self.user_version = 0
+        self.extra_master_rows = List[RawMasterRow]()
 
     def __init__(out self, *, copy: Self):
         self.tables = copy.tables.copy()
@@ -191,6 +288,7 @@ struct SchemaCatalog(ImplicitlyCopyable, Copyable, Movable):
         self.views = copy.views.copy()
         self.triggers = copy.triggers.copy()
         self.user_version = copy.user_version
+        self.extra_master_rows = copy.extra_master_rows.copy()
 
     def __init__(out self, *, deinit move: Self):
         self.tables = move.tables^
@@ -198,6 +296,24 @@ struct SchemaCatalog(ImplicitlyCopyable, Copyable, Movable):
         self.views = move.views^
         self.triggers = move.triggers^
         self.user_version = move.user_version
+        self.extra_master_rows = move.extra_master_rows^
+
+    def name_in_use(self, name: String) -> String:
+        """ Returns the kind ("table", "view", "index") already using `name`, or ""."""
+        if self.find_table_index(name) >= 0:
+            return "table"
+        if self.find_view(name):
+            return "view"
+        if self.find_index(name):
+            return "index"
+        for t in range(len(self.tables)):
+            for a in range(len(self.tables[t].auto_indexes)):
+                if nocase_compare(self.tables[t].auto_indexes[a].name, name) == 0:
+                    return "index"
+        for r in range(len(self.extra_master_rows)):
+            if nocase_compare(self.extra_master_rows[r].name, name) == 0:
+                return self.extra_master_rows[r].type_name
+        return ""
 
     def add_table(mut self, table: TableDef):
         self.tables.append(table)
@@ -345,13 +461,15 @@ struct TriggerDef(ImplicitlyCopyable, Copyable, Movable):
     var event_type: Int # INSERT/UPDATE/DELETE
     var table_name: String
     var action_sql: String
+    var sql: String  # original CREATE TRIGGER text
 
-    def __init__(out self, name: String, timing: Int, event_type: Int, table_name: String, action_sql: String):
+    def __init__(out self, name: String, timing: Int, event_type: Int, table_name: String, action_sql: String, sql: String = ""):
         self.name = name
         self.timing = timing
         self.event_type = event_type
         self.table_name = table_name
         self.action_sql = action_sql
+        self.sql = sql
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -359,6 +477,7 @@ struct TriggerDef(ImplicitlyCopyable, Copyable, Movable):
         self.event_type = copy.event_type
         self.table_name = copy.table_name
         self.action_sql = copy.action_sql
+        self.sql = copy.sql
 
     def __init__(out self, *, deinit move: Self):
         self.name = move.name^
@@ -366,3 +485,4 @@ struct TriggerDef(ImplicitlyCopyable, Copyable, Movable):
         self.event_type = move.event_type
         self.table_name = move.table_name^
         self.action_sql = move.action_sql^
+        self.sql = move.sql^

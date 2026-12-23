@@ -1,9 +1,18 @@
 """ Phase 5 Verification: End-to-End simop Integration Test (WAL + BLOBs + Multi-Table JOINs)."""
 
 from tests.harness import TestHarness
+from src.vfs.vfs_os import VFS
 from src.engine.connection import connect
 from src.ext.crypto import hex_encode
 
+
+
+def _remove_db_files(path: String) raises:
+    """ Starts each run from a fresh database (and drops any -wal/-shm left by a previous run)."""
+    var vfs = VFS()
+    for suffix in ["", "-wal", "-shm", "-leansql-tmp"]:
+        if vfs.file_exists(path + suffix):
+            vfs.delete_file(path + suffix)
 
 def run_simop_integration_tests(mut h: TestHarness) raises:
     print("\n=======================================================")
@@ -11,6 +20,7 @@ def run_simop_integration_tests(mut h: TestHarness) raises:
     print("=======================================================")
 
     var db_path = "suite32_simop.db"
+    _remove_db_files(db_path)
     var sim_con = connect(db_path)
     _ = sim_con.execute("PRAGMA journal_mode=WAL")
 
