@@ -159,7 +159,7 @@ def _slice_str(bytes: Span[UInt8, _], start: Int, end: Int) -> String:
     """ Builds a String from a UTF-8 byte range without re-encoding each byte."""
     if end <= start:
         return String()
-    return String(StringSlice(unsafe_from_utf8=bytes[start:end]))
+    return String(unsafe_from_utf8=bytes[start:end])
 
 
 def tokenize_sql(sql: String) raises -> List[Token]:
@@ -578,7 +578,7 @@ def split_sql_statements(sql: String) raises -> List[String]:
         var a = tokens[first].start
         var b = tokens[last].end
         if a >= 0 and b > a:
-            res.append(String(StringSlice(unsafe_from_utf8=bytes[a:b])))
+            res.append(String(unsafe_from_utf8=bytes[a:b]))
         if i < len(tokens) and tokens[i].token_type == TK_SEMI:
             i += 1
     return res^

@@ -1576,9 +1576,9 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
         if begin_idx < 0 or end_idx < 0:
             raise Error("malformed trigger definition: " + trg.name)
         if when_idx >= 0 and when_idx + 1 < begin_idx:
-            when_sql = String(StringSlice(unsafe_from_utf8=b[toks[when_idx + 1].start:toks[begin_idx - 1].end]))
+            when_sql = String(unsafe_from_utf8=b[toks[when_idx + 1].start:toks[begin_idx - 1].end])
         if end_idx > begin_idx + 1:
-            var body_sql = String(StringSlice(unsafe_from_utf8=b[toks[begin_idx + 1].start:toks[end_idx - 1].end]))
+            var body_sql = String(unsafe_from_utf8=b[toks[begin_idx + 1].start:toks[end_idx - 1].end])
             body = split_sql_statements(body_sql)
 
     def _fire_triggers(
@@ -2175,8 +2175,8 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                         break
                 if colon_pos < 0:
                     raise Error("malformed RENAME COLUMN")
-                var old_c = String(StringSlice(unsafe_from_utf8=nb[0:colon_pos]))
-                var new_c = String(StringSlice(unsafe_from_utf8=nb[colon_pos + 1:len(nb)]))
+                var old_c = String(unsafe_from_utf8=nb[0:colon_pos])
+                var new_c = String(unsafe_from_utf8=nb[colon_pos + 1:len(nb)])
                 var c_idx = tbl.find_column_index(old_c)
                 if c_idx < 0:
                     raise Error("no such column: \"" + old_c + "\"")

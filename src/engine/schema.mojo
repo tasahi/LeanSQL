@@ -174,9 +174,9 @@ def quote_identifier(name: String) -> String:
     var seg = 0
     for i in range(len(b)):
         if b[i] == 34:
-            res += String(StringSlice(unsafe_from_utf8=b[seg:i])) + "\"\""
+            res += String(unsafe_from_utf8=b[seg:i]) + "\"\""
             seg = i + 1
-    res += String(StringSlice(unsafe_from_utf8=b[seg:len(b)])) + "\""
+    res += String(unsafe_from_utf8=b[seg:len(b)]) + "\""
     return res
 
 

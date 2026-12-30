@@ -1879,7 +1879,7 @@ def _parse_create_index_body(tokens: List[Token], mut pos: Int, mut ci: CreateIn
             var cb = cname.as_bytes()
             for k in range(len(cb) - 1, -1, -1):
                 if cb[k] == 46:  # strip `tbl.` qualifier
-                    var tail = String(StringSlice(unsafe_from_utf8=cb[k + 1:len(cb)]))
+                    var tail = String(unsafe_from_utf8=cb[k + 1:len(cb)])
                     cname = tail
                     break
             ci.columns.append(cname)

@@ -162,11 +162,10 @@ struct DiskFile(Movable):
             flags |= O_CREAT
 
         var c_path_buf = _make_c_path(path)
-        var c_path = Pointer[c_char, ImmutAnyOrigin](unsafe_from_address=Int(c_path_buf.unsafe_ptr()))
-
-        var fd = external_call["open", c_int, Pointer[c_char, ImmutAnyOrigin], c_int, c_int, num_fixed_args=2](
-            c_path, c_int(flags), c_int(0o644)
+        var fd = external_call["open", c_int, Int, c_int, c_int, num_fixed_args=2](
+            Int(c_path_buf.unsafe_ptr()), c_int(flags), c_int(0o644)
         )
+        _ = c_path_buf^
 
         if Int(fd) < 0:
             raise Error("Failed to open file: " + path)
@@ -346,8 +345,8 @@ struct VFS:
     def delete_file(self, path: String) raises:
         """Deletes a file from the filesystem."""
         var c_path_buf = _make_c_path(path)
-        var c_path = Pointer[c_char, ImmutAnyOrigin](unsafe_from_address=Int(c_path_buf.unsafe_ptr()))
-        var res = external_call["unlink", c_int, Pointer[c_char, ImmutAnyOrigin]](c_path)
+        var res = external_call["unlink", c_int, Int](Int(c_path_buf.unsafe_ptr()))
+        _ = c_path_buf^
         if Int(res) != 0:
             raise Error("unlink failed for file: " + path)
 
@@ -355,9 +354,7 @@ struct VFS:
         """Atomically replaces `new_path` with `old_path` (POSIX rename)."""
         var old_buf = _make_c_path(old_path)
         var new_buf = _make_c_path(new_path)
-        var c_old = Pointer[c_char, ImmutAnyOrigin](unsafe_from_address=Int(old_buf.unsafe_ptr()))
-        var c_new = Pointer[c_char, ImmutAnyOrigin](unsafe_from_address=Int(new_buf.unsafe_ptr()))
-        var res = external_call["rename", c_int, Pointer[c_char, ImmutAnyOrigin], Pointer[c_char, ImmutAnyOrigin]](c_old, c_new)
+        var res = external_call["rename", c_int, Int, Int](Int(old_buf.unsafe_ptr()), Int(new_buf.unsafe_ptr()))
         _ = old_buf^
         _ = new_buf^
         if Int(res) != 0:
@@ -366,6 +363,6 @@ struct VFS:
     def file_exists(self, path: String) -> Bool:
         """Returns True if the file exists."""
         var c_path_buf = _make_c_path(path)
-        var c_path = Pointer[c_char, ImmutAnyOrigin](unsafe_from_address=Int(c_path_buf.unsafe_ptr()))
-        var res = external_call["access", c_int, Pointer[c_char, ImmutAnyOrigin], c_int](c_path, c_int(0))
+        var res = external_call["access", c_int, Int, c_int](Int(c_path_buf.unsafe_ptr()), c_int(0))
+        _ = c_path_buf^
         return Int(res) == 0

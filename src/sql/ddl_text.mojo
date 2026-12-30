@@ -12,7 +12,7 @@ from src.engine.schema import quote_identifier
 def _sub(b: Span[UInt8, _], start: Int, end: Int) -> String:
     if end <= start:
         return String()
-    return String(StringSlice(unsafe_from_utf8=b[start:end]))
+    return String(unsafe_from_utf8=b[start:end])
 
 
 def _is_word_byte(c: UInt8) -> Bool:
