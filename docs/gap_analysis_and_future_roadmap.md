@@ -82,7 +82,7 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 ### Gap 4: Multi-Page B-Tree & Overflow Page Disk Persistence
 - **Current State in Mojo**: `_save_to_disk()` in `src/engine/connection.mojo` writes a single 4 KB leaf page per table (`total_pages = 1 + n_tables`), and `_load_from_disk()` only walks single-level leaf pages.
 - **C SQLite Equivalent**: `btree.c` / `pager.c` support multi-level interior B-tree pages (page splits/merges) and overflow page chains for large rows exceeding `max_local` payload size.
-- **Impact**: Prevents opening, querying, or persisting multi-MB SQLite 3 databases with interior B-tree pages or multi-KB rows (e.g. `simop`'s 13 MB `OpenSim.db` with 29 tables and multi-KB binary `assets` rows).
+- **Impact**: Prevents opening, querying, or persisting multi-MB SQLite 3 databases with interior B-tree pages or multi-KB rows (e.g. `osimo`'s 13 MB `OpenSim.db` with 29 tables and multi-KB binary `assets` rows).
 - **Priority**: **High**.
 
 ### Gap 5: First-Class `SQLITE_BLOB` Value Representation
@@ -124,7 +124,7 @@ The following represents edge cases, optional concurrency modes, and advanced pl
   - Implement interior B-tree page traversal and page splitting in `btree.mojo` / `connection.mojo` so tables are not limited to a single 4 KB leaf page.
   - Implement overflow page chains for records exceeding `max_local` payload size.
   - Update `_load_from_disk()` and `_save_to_disk()` to read/write multi-level B-trees and overflow pages.
-- **Verification**: Open and query a real multi-MB SQLite 3 database (e.g. `simop`'s 13 MB `OpenSim.db` with 29 tables and 433 `assets` rows) and verify 100% row/byte parity against `sqlite3`.
+- **Verification**: Open and query a real multi-MB SQLite 3 database (e.g. `osimo`'s 13 MB `OpenSim.db` with 29 tables and 433 `assets` rows) and verify 100% row/byte parity against `sqlite3`.
 
 ### Phase 3: Multi-Connection Concurrency, Cache Coherence & WAL Mode (**Completed** — see [phase_3_walkthrough.md](file:///home/tasahi/Mojo/Lean_proy/LeanSQL/docs/stages/phase_3_walkthrough.md))
 - **Targets**: `src/vfs/vfs_os.mojo`, `src/vfs/pager.mojo`, `src/vfs/journal.mojo`, `src/engine/connection.mojo`
@@ -145,7 +145,7 @@ The following represents edge cases, optional concurrency modes, and advanced pl
 - **Targets**: `src/engine/connection.mojo`, `src/sql/parser.mojo`, `tests/`
 - **Deliverables**:
   - Remove redundant `^` transfers on borrowed arguments for a zero-warning Mojo 1.2.0 build.
-  - Add an end-to-end integration test simulating `simop` (concurrent Mojo engine + Python FastAPI thread + BLOBs + multi-table queries).
+  - Add an end-to-end integration test simulating `osimo` (concurrent Mojo engine + Python FastAPI thread + BLOBs + multi-table queries).
 - **Verification**: `bash tests/run_tests.sh` passes 100% with zero compiler warnings.
 
 ---

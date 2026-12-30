@@ -1,7 +1,7 @@
 ---
 type: walkthrough
 title: "LeanSQL Phase 5 Walkthrough: Mojo 1.2 Warning Cleanup & Real-World Integration Testing"
-description: "Implementation walkthrough for Phase 5: zero-warning Mojo 1.2.0 build and end-to-end simop integration testing."
+description: "Implementation walkthrough for Phase 5: zero-warning Mojo 1.2.0 build and end-to-end osimo integration testing."
 tags:
   - mojo
   - sqlite
@@ -32,9 +32,9 @@ Removed all 32 compiler warnings across the codebase for a **zero-warning** Mojo
 
 ---
 
-## 2. End-to-End `simop` Integration Test (`tests/engine/test_suite_32_simop_integration.mojo`)
+## 2. End-to-End `osimo` Integration Test (`tests/engine/test_suite_32_osimo_integration.mojo`)
 
-- Simulates a concurrent `simop` workload with two connections (`sim_con` writer and `api_con` reader) in `PRAGMA journal_mode=WAL`:
+- Simulates a concurrent `osimo` workload with two connections (`sim_con` writer and `api_con` reader) in `PRAGMA journal_mode=WAL`:
   - `UserAccount`, `AvatarAppearance` (218-byte `VisualParams` BLOB), `Assets` (8 KB binary `Data` overflow BLOB), and `SceneObject` tables.
   - Multi-table 4-way `JOIN` query from `api_con` verifying 100% row and byte parity.
   - Cross-connection `UPDATE` from `api_con` observed immediately by `sim_con` via `file_change_counter` cache coherence.
@@ -44,5 +44,5 @@ Removed all 32 compiler warnings across the codebase for a **zero-warning** Mojo
 ## 3. Verification & Test Results
 
 - **Compiler Warnings**: **0** warnings under Mojo 1.2.0.
-- **Suite 32 (`tests/engine/test_suite_32_simop_integration.mojo`)**: **9 / 9** assertions passed.
+- **Suite 32 (`tests/engine/test_suite_32_osimo_integration.mojo`)**: **9 / 9** assertions passed.
 - **Full Mojo Test Suite (`tests/run_all_test_suites.mojo`)**: **468 / 468** assertions passed across all 32 suites.

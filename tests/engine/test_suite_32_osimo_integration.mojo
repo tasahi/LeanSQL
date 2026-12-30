@@ -1,4 +1,4 @@
-""" Phase 5 Verification: End-to-End simop Integration Test (WAL + BLOBs + Multi-Table JOINs)."""
+""" Phase 5 Verification: End-to-End osimo Integration Test (WAL + BLOBs + Multi-Table JOINs)."""
 
 from tests.harness import TestHarness
 from src.vfs.vfs_os import VFS
@@ -14,12 +14,12 @@ def _remove_db_files(path: String) raises:
         if vfs.file_exists(path + suffix):
             vfs.delete_file(path + suffix)
 
-def run_simop_integration_tests(mut h: TestHarness) raises:
+def run_osimo_integration_tests(mut h: TestHarness) raises:
     print("\n=======================================================")
-    print("=== Suite 32: simop End-to-End Integration          ===")
+    print("=== Suite 32: osimo End-to-End Integration          ===")
     print("=======================================================")
 
-    var db_path = "suite32_simop.db"
+    var db_path = "suite32_osimo.db"
     _remove_db_files(db_path)
     var sim_con = connect(db_path)
     _ = sim_con.execute("PRAGMA journal_mode=WAL")
@@ -56,29 +56,29 @@ def run_simop_integration_tests(mut h: TestHarness) raises:
         "WHERE s.id = 100"
     )
     var rows = cur_join.fetchall()
-    h.assert_equal_int("simop-1.1a", len(rows), 1, "Multi-table JOIN returns 1 row")
-    h.assert_equal("simop-1.1b", rows[0].get_string(0), "Alice", "Joined username matches")
-    h.assert_equal("simop-1.1c", rows[0].get_string(1), "terrain_tex", "Joined asset name matches")
-    h.assert_equal_float("simop-1.1d", rows[0].get_float(2), 128.5, 0.001, "Joined pos_x matches")
+    h.assert_equal_int("osimo-1.1a", len(rows), 1, "Multi-table JOIN returns 1 row")
+    h.assert_equal("osimo-1.1b", rows[0].get_string(0), "Alice", "Joined username matches")
+    h.assert_equal("osimo-1.1c", rows[0].get_string(1), "terrain_tex", "Joined asset name matches")
+    h.assert_equal_float("osimo-1.1d", rows[0].get_float(2), 128.5, 0.001, "Joined pos_x matches")
 
     var got_vp = rows[0].get_blob(3)
     var got_asset = rows[0].get_blob(4)
-    h.assert_equal_int("simop-1.2a", len(got_vp), 218, "VisualParams 218-byte BLOB round-trips")
-    h.assert_equal_int("simop-1.2b", Int(got_vp[217]), Int(vp[217]), "VisualParams last byte matches")
-    h.assert_equal_int("simop-1.2c", len(got_asset), 8192, "Assets 8 KB overflow BLOB round-trips")
-    h.assert_equal_int("simop-1.2d", Int(got_asset[8191]), Int(asset_data[8191]), "Assets last byte matches")
+    h.assert_equal_int("osimo-1.2a", len(got_vp), 218, "VisualParams 218-byte BLOB round-trips")
+    h.assert_equal_int("osimo-1.2b", Int(got_vp[217]), Int(vp[217]), "VisualParams last byte matches")
+    h.assert_equal_int("osimo-1.2c", len(got_asset), 8192, "Assets 8 KB overflow BLOB round-trips")
+    h.assert_equal_int("osimo-1.2d", Int(got_asset[8191]), Int(asset_data[8191]), "Assets last byte matches")
 
     # api_con updates SceneObject; sim_con sees it via cache coherence
     _ = api_con.execute("UPDATE SceneObject SET pos_x = 256.25 WHERE id = 100")
     var cur_sim = sim_con.execute("SELECT pos_x FROM SceneObject WHERE id = 100")
     var sim_rows = cur_sim.fetchall()
-    h.assert_equal_float("simop-1.3a", sim_rows[0].get_float(0), 256.25, 0.001, "sim_con sees api_con update")
+    h.assert_equal_float("osimo-1.3a", sim_rows[0].get_float(0), 256.25, 0.001, "sim_con sees api_con update")
 
     api_con.close()
     sim_con.close()
 
 
 def main() raises:
-    var h = TestHarness("Suite 32: simop End-to-End Integration")
-    run_simop_integration_tests(h)
+    var h = TestHarness("Suite 32: osimo End-to-End Integration")
+    run_osimo_integration_tests(h)
     h.summary()
