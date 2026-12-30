@@ -150,33 +150,33 @@ struct Row(ImplicitlyCopyable, Copyable, Movable, Sized):
         self.col_names = move.col_names^
 
     def __len__(self) -> Int:
-        """ Returns the number of columns in this row. """
+        """ Returns the number of columns in this row."""
         return len(self.values)
 
     def column_count(self) -> Int:
-        """ Returns the number of columns in this row. """
+        """ Returns the number of columns in this row."""
         return len(self.values)
 
     def __getitem__(self, idx: Int) -> Value:
-        """ Accesses column cell value at 0-indexed position `idx`. """
+        """ Accesses column cell value at 0-indexed position `idx`."""
         return self.values[idx]
 
     def get_int(self, idx: Int) -> Int64:
-        """ Retrieves column value at `idx` as an Int64. """
+        """ Retrieves column value at `idx` as an Int64."""
         return self.values[idx].to_int()
 
     def get_float(self, idx: Int) -> Float64:
-        """ Retrieves column value at `idx` as a Float64. """
+        """ Retrieves column value at `idx` as a Float64."""
         return self.values[idx].to_float()
 
     def get_string(self, idx: Int) -> String:
-        """ Retrieves column value at `idx` as a String. """
+        """ Retrieves column value at `idx` as a String."""
         return self.values[idx].to_string()
 
     def get_blob(self, idx: Int) -> List[UInt8]:
-        """ Retrieves column value at `idx` as a byte list. """
+        """ Retrieves column value at `idx` as a byte list."""
         return self.values[idx].to_blob()
 
     def is_null(self, idx: Int) -> Bool:
-        """ Checks whether column value at `idx` is NULL. """
+        """ Checks whether column value at `idx` is NULL."""
         return self.values[idx].is_null()

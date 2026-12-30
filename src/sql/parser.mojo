@@ -1579,7 +1579,8 @@ def _parse_default(tokens: List[Token], mut pos: Int, mut col: ColumnDef) raises
     elif (t.token_type == TK_PLUS or t.token_type == TK_MINUS) and pos + 1 < len(tokens) and (tokens[pos + 1].token_type == TK_INTEGER or tokens[pos + 1].token_type == TK_FLOAT):
         var num = tokens[pos + 1].text
         if t.token_type == TK_MINUS:
-            num = "-" + num
+            var neg = "-" + num
+            num = neg^
         if tokens[pos + 1].token_type == TK_INTEGER:
             col.default_value = Value.of_int(Int64(atol(num)))
         else:

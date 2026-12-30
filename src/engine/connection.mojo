@@ -2720,14 +2720,14 @@ struct Connection(ImplicitlyCopyable, Copyable, Movable):
                     var star_pos = _star_positions(col.expr, table_col_names, hidden_cols, sel)
                     for k in range(len(star_pos)):
                         var full = table_col_names[star_pos[k]]
-                        var dot = full.find(".")
+                        var dot = _find_dot(full)
                         out_col_names.append(String(full[byte=dot + 1:]) if dot >= 0 else full)
                 elif col.col_alias != "":
                     out_col_names.append(col.col_alias)
                 elif col.expr.kind == EXPR_COLUMN:
                     # SQLite labels `t.col` as `col`
                     var cn = col.expr.col_name
-                    var cdot = cn.find(".")
+                    var cdot = _find_dot(cn)
                     out_col_names.append(String(cn[byte=cdot + 1:]) if cdot >= 0 else cn)
                 elif col.expr.kind == EXPR_FUNC:
                     out_col_names.append(col.expr.func_name)
@@ -3540,7 +3540,7 @@ def _star_positions(star: Expr, col_names: List[String], hidden: List[Bool], sel
             continue
         if qual != "":
             var name = col_names[c]
-            var dot = name.find(".")
+            var dot = _find_dot(name)
             if dot >= 0:
                 if nocase_compare(String(name[byte=0:dot]), qual) != 0:
                     continue
@@ -3551,3 +3551,12 @@ def _star_positions(star: Expr, col_names: List[String], hidden: List[Bool], sel
                     continue
         res.append(c)
     return res^
+
+
+def _find_dot(s: String) -> Int:
+    """ Returns the byte index of the first '.' in `s`, or -1 if absent."""
+    var b = s.as_bytes()
+    for i in range(len(b)):
+        if b[i] == 46:
+            return i
+    return -1

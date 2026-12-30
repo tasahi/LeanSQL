@@ -294,7 +294,8 @@ def sql_printf(args: List[Value]) -> Value:
                         var num_str = String(val.to_int())
                         if spec == "04":
                             while num_str.byte_length() < 4:
-                                num_str = "0" + num_str
+                                var padded = "0" + num_str
+                                num_str = padded^
                         res += num_str
                     elif conv == "f":
                         var f_val = val.to_float()
@@ -304,7 +305,8 @@ def sql_printf(args: List[Value]) -> Value:
                             var cents = f_cents % 100
                             var c_str = String(cents)
                             if c_str.byte_length() < 2:
-                                c_str = "0" + c_str
+                                var padded = "0" + c_str
+                                c_str = padded^
                             res += String(dollars) + "." + c_str
                         else:
                             res += String(f_val)

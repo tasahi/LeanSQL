@@ -114,7 +114,7 @@ def run_sqlite_file_compat_tests(mut h: TestHarness) raises:
     h.assert_equal("compat-1.2e", _py_scalar(sqlite3, path, "SELECT COUNT(*) FROM audit"), "400", "Trigger rows persisted")
     h.assert_equal("compat-1.2f", _py_scalar(sqlite3, path, "PRAGMA user_version"), "33", "user_version persisted in the header")
     h.assert_equal("compat-1.2g", _py_scalar(sqlite3, path, "SELECT seq FROM sqlite_sequence WHERE name = 'item'"), "400", "sqlite_sequence maintained for AUTOINCREMENT")
-    h.assert_true("compat-1.2h", _py_scalar(sqlite3, path, "SELECT sql FROM sqlite_master WHERE name = 'item'").find("CHECK (qty >= 0)") >= 0, "Original DDL text preserved")
+    h.assert_true("compat-1.2h", "CHECK (qty >= 0)" in _py_scalar(sqlite3, path, "SELECT sql FROM sqlite_master WHERE name = 'item'"), "Original DDL text preserved")
 
     var db2 = connect(path)
     h.assert_equal("compat-1.3a", _scalar(db2, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'view'"), "1", "View definition loaded on reopen")

@@ -90,7 +90,7 @@ def run_query_semantics_tests(mut h: TestHarness) raises:
     _ = db.execute("INSERT INTO t VALUES ('w', 5)")
     _ = db.execute("DELETE FROM t WHERE a = 'w'")
     h.assert_equal("sem-4.1a", _all(db, "SELECT m FROM log ORDER BY rowid"), "z:30->300|second|before w|deleted w 4", "Per-row OLD/NEW, WHEN, UPDATE OF, BEFORE, multi-statement body")
-    h.assert_true("sem-4.1b", _error_of(db, "CREATE TRIGGER bad AFTER INSERT ON t BEGIN INSRT INTO log VALUES (1); END").find("syntax error") >= 0, "Malformed trigger body rejected at CREATE")
+    h.assert_true("sem-4.1b", "syntax error" in _error_of(db, "CREATE TRIGGER bad AFTER INSERT ON t BEGIN INSRT INTO log VALUES (1); END"), "Malformed trigger body rejected at CREATE")
     _ = db.execute("CREATE TRIGGER fail AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('partial'); INSERT INTO nowhere VALUES (1); END")
     h.assert_true("sem-4.1c", _error_of(db, "INSERT INTO t VALUES ('q', 9)").startswith("no such table"), "Failing trigger fails the statement")
     h.assert_equal("sem-4.1d", _all(db, "SELECT COUNT(*) FROM log WHERE m = 'partial' OR m = 'before q'"), "0", "Trigger effects undone with the statement")

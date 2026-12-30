@@ -108,7 +108,7 @@ def eval_expr_row( expr: Expr, row: Row, col_names: List[String],
         var lname = name.lower()
         var qual = String()
         var bare = lname
-        var dot = lname.find(".")
+        var dot = _find_dot(lname)
         if dot >= 0:
             qual = String(name[byte=0:dot + 1])
             bare = String(lname[byte=dot + 1:])
@@ -341,3 +341,11 @@ def eval_expr_row( expr: Expr, row: Row, col_names: List[String],
         return Value.of_null()
 
     return Value.of_null()
+
+def _find_dot(s: String) -> Int:
+    """ Returns the byte index of the first '.' in `s`, or -1 if absent."""
+    var b = s.as_bytes()
+    for i in range(len(b)):
+        if b[i] == 46:
+            return i
+    return -1
